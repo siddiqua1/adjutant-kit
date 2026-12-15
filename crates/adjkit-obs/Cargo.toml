@@ -1,0 +1,30 @@
+[package]
+name = "adjkit-obs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Privacy-first logging, diagnostics bundling, and opt-out telemetry primitives for adjutant-kit"
+
+[features]
+default = ["telemetry-http"]
+telemetry-http = ["dep:reqwest", "dep:tokio"]
+
+[dependencies]
+adjkit-core.workspace = true
+reqwest = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

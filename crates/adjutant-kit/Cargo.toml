@@ -1,0 +1,20 @@
+[package]
+name = "adjutant-kit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Feature-gated umbrella crate for adjutant-kit"
+
+[features]
+default = ["core", "obs"]
+core = ["dep:adjkit-core"]
+obs = ["core", "dep:adjkit-obs"]
+
+[dependencies]
+adjkit-core = { workspace = true, optional = true }
+adjkit-obs = { workspace = true, optional = true }
+
+[lints]
+workspace = true
