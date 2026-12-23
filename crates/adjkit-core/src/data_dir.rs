@@ -422,6 +422,9 @@ pub fn resolve_data_dir(
 /// and a link where a folder of the target should be is an error, because the data would end up
 /// somewhere else.
 ///
+/// Data that is written while this runs may be missing in the target. To include it, do the same
+/// again when nothing writes any more, which only copies what has changed.
+///
 /// What is in [`DataDirInfo::private_dir`] stays where it is.
 ///
 /// # Errors
@@ -643,10 +646,42 @@ fn copy_dir_keeping_newer(source: &Path, destination: &Path) -> Result<(), DataD
         if file_type.is_dir() {
             copy_dir_keeping_newer(&from, &to)?;
         } else if file_type.is_file() && is_newer(&from, &to) {
-            replace_file(&to, |tmp_path| fs::copy(&from, tmp_path).map(|_| ()))?;
+            replace_file(&to, |tmp_path| copy_with_time(&from, tmp_path))?;
         }
     }
     Ok(())
+}
+
+/// Copies a file and the time of its last change, so that any later change is newer than the copy.
+fn copy_with_time(from: &Path, to: &Path) -> io::Result<()> {
+    /// Changes that are closer together can leave the same time, because some file systems only
+    /// count every other second.
+    const CLOCK_STEP: Duration = Duration::from_secs(2);
+
+    // Before copying, because the file can change while it is read.
+    let original = fs::metadata(from)?;
+    let mut modified = original.modified()?;
+    let age = SystemTime::now().duration_since(modified);
+    if age.map_or(true, |age| age < CLOCK_STEP) && !original.permissions().readonly() {
+        // The next change might not be visible in the time, so this file is copied again anyway.
+        modified -= CLOCK_STEP * 2;
+    }
+    fs::copy(from, to)?;
+    set_modified(to, modified)
+}
+
+/// Sets the time of the last change, also for files that are write-protected.
+fn set_modified(path: &Path, time: SystemTime) -> io::Result<()> {
+    let mut options = fs::File::options();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        options.access_mode(FILE_WRITE_ATTRIBUTES);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    options.open(path)?.set_modified(time)
 }
 
 /// Whether `from` changed after `to`; also true when `to` is missing or has no known time.
@@ -663,8 +698,8 @@ mod tests {
     use super::{
         BOOTSTRAP_CONFIG_FILE, BootstrapConfig, DataDirError, DataDirInfo, DataDirSource,
         DataDirSpec, create_private_dir, default_config_root_from_env, prune_by_age_and_size,
-        prune_old_entries, relocate_data_dir, resolve_data_dir_with_env, write_bytes_atomic,
-        write_private_bytes_atomic,
+        prune_old_entries, relocate_data_dir, resolve_data_dir_with_env, set_modified,
+        write_bytes_atomic, write_private_bytes_atomic,
     };
     use std::ffi::OsStr;
     use std::fs;
@@ -1049,36 +1084,99 @@ mod tests {
         );
     }
 
+    /// Moves the data from the folder `old` to the folder `new`.
+    fn relocate_in(dir: &Path) {
+        let current = DataDirInfo {
+            data_dir: dir.join("old"),
+            portable: false,
+            source: DataDirSource::DefaultOs,
+            bootstrap_config_path: dir.join(BOOTSTRAP_CONFIG_FILE),
+        };
+        relocate_data_dir(&make_spec(), &current, &dir.join("new")).expect("relocate");
+    }
+
+    fn write_changed_at(path: &Path, text: &str, time: SystemTime) {
+        fs::create_dir_all(path.parent().expect("parent")).expect("create");
+        fs::write(path, text).expect("write");
+        set_modified(path, time).expect("set time");
+    }
+
+    fn modified(path: &Path) -> SystemTime {
+        let metadata = fs::metadata(path).expect("metadata");
+        metadata.modified().expect("time")
+    }
+
+    fn ago(secs: u64) -> SystemTime {
+        SystemTime::now() - Duration::from_secs(secs)
+    }
+
     #[test]
     fn relocating_back_keeps_files_that_are_newer_in_the_target() {
         let temp = TempDir::new().expect("tempdir");
         let (old, new) = (temp.path().join("old"), temp.path().join("new"));
-        let set = |path: PathBuf, text: &str, age_secs: u64| {
-            fs::create_dir_all(path.parent().expect("parent")).expect("create");
-            fs::write(&path, text).expect("write");
-            fs::File::options()
-                .write(true)
-                .open(&path)
-                .expect("open")
-                .set_modified(SystemTime::now() - Duration::from_secs(age_secs))
-                .expect("set time");
-        };
-        set(old.join("cache").join("kept"), "older copy", 100);
-        set(new.join("cache").join("kept"), "newer copy", 10);
-        set(old.join("cache").join("updated"), "newer copy", 10);
-        set(new.join("cache").join("updated"), "older copy", 100);
+        write_changed_at(&old.join("cache/kept"), "older copy", ago(100));
+        write_changed_at(&new.join("cache/kept"), "newer copy", ago(10));
+        write_changed_at(&old.join("cache/updated"), "newer copy", ago(10));
+        write_changed_at(&new.join("cache/updated"), "older copy", ago(100));
 
-        let current = DataDirInfo {
-            data_dir: old,
-            portable: false,
-            source: DataDirSource::DefaultOs,
-            bootstrap_config_path: temp.path().join(BOOTSTRAP_CONFIG_FILE),
-        };
-        relocate_data_dir(&make_spec(), &current, &new).expect("relocate");
+        relocate_in(temp.path());
         for name in ["kept", "updated"] {
             let text = fs::read_to_string(new.join("cache").join(name)).expect("read");
             assert_eq!(text, "newer copy", "{name}");
         }
+    }
+
+    #[test]
+    fn relocating_again_only_copies_what_has_changed() {
+        let temp = TempDir::new().expect("tempdir");
+        let original = temp.path().join("old/cache/state.txt");
+        let copy = temp.path().join("new/cache/state.txt");
+        let relocated = || {
+            relocate_in(temp.path());
+            fs::read_to_string(&copy).expect("read")
+        };
+
+        write_changed_at(&original, "first", ago(3600));
+        assert_eq!(relocated(), "first");
+        assert_eq!(modified(&copy), modified(&original));
+
+        write_changed_at(&copy, "still there", modified(&original));
+        assert_eq!(relocated(), "still there");
+
+        // As if a slow copy had still been running when the file changed.
+        write_changed_at(&original, "second", ago(3000));
+        assert_eq!(relocated(), "second");
+
+        // Both changes are too close together for the clock.
+        let now = SystemTime::now();
+        for text in ["third", "fourth"] {
+            write_changed_at(&original, text, now);
+            assert_eq!(relocated(), text);
+        }
+    }
+
+    #[test]
+    fn write_protected_files_can_be_relocated() {
+        let temp = TempDir::new().expect("tempdir");
+        let times = [("old", ago(3600)), ("new", SystemTime::now())];
+        for (name, time) in times {
+            let original = temp.path().join("old/cache").join(name);
+            write_changed_at(&original, name, time);
+            let mut permissions = fs::metadata(&original).expect("metadata").permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&original, permissions).expect("protect");
+        }
+        for _ in 0..2 {
+            relocate_in(temp.path());
+            for (name, _) in times {
+                let original = temp.path().join("old/cache").join(name);
+                let copy = temp.path().join("new/cache").join(name);
+                assert_eq!(modified(&copy), modified(&original), "{name}");
+                assert_eq!(fs::read_to_string(&copy).expect("read"), name);
+            }
+        }
+        temp.close()
+            .expect("write protection does not get in the way");
     }
 
     #[cfg(windows)]
