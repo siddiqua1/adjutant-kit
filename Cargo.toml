@@ -6,6 +6,7 @@ members = [
     "crates/adjkit-core",
     "crates/adjkit-net",
     "crates/adjkit-obs",
+    "crates/adjkit-release",
     "crates/adjkit-sched",
     "crates/adjutant-kit",
 ]

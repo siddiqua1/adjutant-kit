@@ -101,6 +101,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "adjkit-release"
+version = "0.1.0"
+dependencies = [
+ "adjkit-core",
+ "adjkit-sched",
+ "base64 0.22.1",
+ "flate2",
+ "hex",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "adjkit-sched"
 version = "0.1.0"
 dependencies = [
