@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +23,22 @@ pub enum DataDirError {
     /// A portable data directory cannot be relocated.
     #[error("cannot relocate a portable data directory")]
     PortableRelocationUnsupported,
+    /// The folder was given on the command line or in the environment, which would bring back
+    /// the old folder at the next start.
+    #[error(
+        "the data directory is set by a start option or an environment variable, change it there"
+    )]
+    ChosenAtStart,
+    /// The file that says where the data directory is exists, but it cannot be used.
+    ///
+    /// Repair or delete it. Going on without it would look as if all data was gone.
+    #[error("cannot read `{}`, which says where the data directory is: {reason}", path.display())]
+    UnusableConfig {
+        /// Path of the bootstrap configuration file.
+        path: PathBuf,
+        /// What is wrong with it.
+        reason: String,
+    },
     /// The requested relocation target is invalid.
     #[error("invalid target directory: {0}")]
     InvalidTarget(String),
@@ -66,13 +82,27 @@ pub struct BootstrapConfig {
 }
 
 impl BootstrapConfig {
-    /// Loads the configuration from `path`, returning the default on missing or invalid input.
-    #[must_use]
-    pub fn load(path: &Path) -> Self {
-        fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+    /// Loads the configuration from `path`. If there is no such file, nothing is configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataDirError::UnusableConfig`] if the file cannot be read or is damaged.
+    pub fn load(path: &Path) -> Result<Self, DataDirError> {
+        // Some editors add this to the start of a file.
+        const BYTE_ORDER_MARK: &[u8] = "\u{feff}".as_bytes();
+
+        let unusable = |reason: String| DataDirError::UnusableConfig {
+            path: path.to_path_buf(),
+            reason,
+        };
+        match fs::read(path) {
+            Ok(bytes) => {
+                let json = bytes.strip_prefix(BYTE_ORDER_MARK).unwrap_or(&bytes);
+                serde_json::from_slice(json).map_err(|err| unusable(err.to_string()))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(unusable(err.to_string())),
+        }
     }
 
     /// Saves the configuration atomically to `path`.
@@ -84,7 +114,7 @@ impl BootstrapConfig {
     pub fn save(&self, path: &Path) -> Result<(), DataDirError> {
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|err| DataDirError::Serialization(err.to_string()))?;
-        write_bytes_atomic(path, &bytes)?;
+        write_private_bytes_atomic(path, &bytes)?;
         Ok(())
     }
 }
@@ -118,6 +148,48 @@ pub struct DataDirInfo {
     pub bootstrap_config_path: PathBuf,
 }
 
+impl DataDirInfo {
+    /// Returns the folder for keys, and for settings of the system that have to be restored.
+    ///
+    /// It belongs to the person and this computer. So it is in the profile of the person, which
+    /// other accounts of the computer cannot read, and it stays there when the data directory is
+    /// moved or portable. Do not add its content to [`DataDirSpec::mutable_subdirs`].
+    ///
+    /// If the data directory was chosen at the start, everything is in that one.
+    #[must_use]
+    pub fn private_dir(&self) -> &Path {
+        match self.source {
+            DataDirSource::Explicit | DataDirSource::Env => &self.data_dir,
+            DataDirSource::Portable | DataDirSource::BootstrapConfig | DataDirSource::DefaultOs => {
+                let profile = self.bootstrap_config_path.parent();
+                profile.unwrap_or(&self.data_dir)
+            }
+        }
+    }
+}
+
+/// Creates `dir` and any missing parents, readable only by the current user on Unix.
+///
+/// Use it for folders that hold account data. An existing folder keeps its permissions.
+///
+/// Windows keeps the profile of a person private, so there it only creates the folder. Folders in
+/// other places, such as `D:\Data`, can often be read by every account of the computer. Therefore
+/// keys belong into [`DataDirInfo::private_dir`].
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if the directory cannot be created.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
 /// Writes `bytes` atomically to `path`.
 ///
 /// Creates missing parent directories, writes to a unique temporary sibling, flushes and
@@ -127,38 +199,100 @@ pub struct DataDirInfo {
 ///
 /// Returns an [`io::Error`] if any filesystem operation fails.
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
+    if let Some(parent) = non_empty_parent(path) {
         fs::create_dir_all(parent)?;
     }
+    write_and_rename(
+        path,
+        bytes,
+        fs::File::options().write(true).create_new(true),
+    )
+}
 
+/// Like [`write_bytes_atomic`], but on Unix only the current user can read the file and any
+/// folder this creates.
+///
+/// Use it for keys, credentials, and account data.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if any filesystem operation fails.
+pub fn write_private_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = non_empty_parent(path) {
+        create_private_dir(parent)?;
+    }
+    let mut options = fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    write_and_rename(path, bytes, &options)
+}
+
+fn non_empty_parent(path: &Path) -> Option<&Path> {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+}
+
+fn write_and_rename(path: &Path, bytes: &[u8], options: &fs::OpenOptions) -> io::Result<()> {
+    replace_file(path, |tmp_path| {
+        let mut file = options.open(tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })
+}
+
+/// Lets `write` create a file next to `path`, which then takes the place of `path`. So `path` is
+/// always complete, even if this is interrupted.
+fn replace_file(path: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let file_name = path
         .file_name()
         .map_or_else(|| OsString::from("tmp"), OsStr::to_os_string);
     let tmp_name = format!("{}.{pid}.{seq}.tmp", file_name.to_string_lossy());
-    let tmp_path = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(&tmp_name),
-        _ => PathBuf::from(&tmp_name),
-    };
+    let tmp_path = path.with_file_name(tmp_name);
 
-    let result = (|| -> io::Result<()> {
-        let mut file = fs::File::create(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-
+    let result = write(&tmp_path).and_then(|()| rename_with_retry(&tmp_path, path));
     if result.is_err() {
         let _ = fs::remove_file(&tmp_path);
     }
     result
+}
+
+/// Renames `from` onto `to`, waiting briefly when Windows reports that a file is in use.
+///
+/// Virus scanners and search indexers open new files for a moment, and Windows refuses to
+/// replace an open file. Other systems never need the retry.
+///
+/// # Errors
+///
+/// Returns the last [`io::Error`] if the rename keeps failing for about half a second.
+pub fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    const ATTEMPTS: u32 = 10;
+    let mut attempt = 1;
+    loop {
+        match fs::rename(from, to) {
+            Err(err) if attempt < ATTEMPTS && is_file_in_use(&err) => {
+                std::thread::sleep(Duration::from_millis(10) * attempt);
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn is_file_in_use(err: &io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    cfg!(windows)
+        && matches!(
+            err.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        )
 }
 
 /// Computes the default configuration root from explicit environment inputs.
@@ -212,14 +346,18 @@ pub fn default_config_root(app_dir_name: &str) -> PathBuf {
 }
 
 /// Resolves the data directory using explicit environment inputs.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`DataDirError::UnusableConfig`] if nothing else decides and the bootstrap
+/// configuration is damaged.
 pub fn resolve_data_dir_with_env(
     spec: &DataDirSpec,
     explicit: Option<&Path>,
     env_override: Option<&Path>,
     exe_dir: Option<&Path>,
     config_root: &Path,
-) -> DataDirInfo {
+) -> Result<DataDirInfo, DataDirError> {
     let bootstrap_config_path = config_root.join(BOOTSTRAP_CONFIG_FILE);
 
     let (data_dir, source, portable) =
@@ -233,7 +371,7 @@ pub fn resolve_data_dir_with_env(
         {
             (path, DataDirSource::Portable, true)
         } else {
-            let config = BootstrapConfig::load(&bootstrap_config_path);
+            let config = BootstrapConfig::load(&bootstrap_config_path)?;
             if let Some(path) = config.data_dir.filter(|path| !path.as_os_str().is_empty()) {
                 (path, DataDirSource::BootstrapConfig, false)
             } else {
@@ -241,17 +379,23 @@ pub fn resolve_data_dir_with_env(
             }
         };
 
-    DataDirInfo {
+    Ok(DataDirInfo {
         data_dir,
         portable,
         source,
         bootstrap_config_path,
-    }
+    })
 }
 
 /// Resolves the data directory from the current process environment and executable location.
-#[must_use]
-pub fn resolve_data_dir(spec: &DataDirSpec, explicit: Option<&Path>) -> DataDirInfo {
+///
+/// # Errors
+///
+/// Same as [`resolve_data_dir_with_env`].
+pub fn resolve_data_dir(
+    spec: &DataDirSpec,
+    explicit: Option<&Path>,
+) -> Result<DataDirInfo, DataDirError> {
     let env_override = spec
         .env_override_var
         .as_deref()
@@ -273,12 +417,20 @@ pub fn resolve_data_dir(spec: &DataDirSpec, explicit: Option<&Path>) -> DataDirI
 
 /// Relocates mutable data from `current` to `target_dir` and updates the bootstrap configuration.
 ///
+/// The old folder is left in place. Files that are already newer in the target are kept, so
+/// moving back to a folder used earlier does not lose data. Links in the old folder are left out,
+/// and a link where a folder of the target should be is an error, because the data would end up
+/// somewhere else.
+///
+/// What is in [`DataDirInfo::private_dir`] stays where it is.
+///
 /// # Errors
 ///
 /// Returns [`DataDirError::PortableRelocationUnsupported`] for portable data directories,
-/// [`DataDirError::InvalidTarget`] for empty, identical, or nested targets, [`DataDirError::Io`]
-/// if copying or writing fails, or [`DataDirError::Serialization`] if the bootstrap configuration
-/// cannot be serialized.
+/// [`DataDirError::ChosenAtStart`] if the folder does not come from the bootstrap configuration,
+/// [`DataDirError::InvalidTarget`] for empty, identical, or nested targets and for those with
+/// links, [`DataDirError::Io`] if copying or writing fails, or [`DataDirError::Serialization`] if
+/// the bootstrap configuration cannot be serialized.
 pub fn relocate_data_dir(
     spec: &DataDirSpec,
     current: &DataDirInfo,
@@ -287,33 +439,36 @@ pub fn relocate_data_dir(
     if current.portable {
         return Err(DataDirError::PortableRelocationUnsupported);
     }
+    if matches!(current.source, DataDirSource::Explicit | DataDirSource::Env) {
+        return Err(DataDirError::ChosenAtStart);
+    }
     if target_dir.as_os_str().is_empty() {
         return Err(DataDirError::InvalidTarget(
             "target directory must not be empty".to_string(),
         ));
     }
 
-    let current_path = normalize_path(&current.data_dir);
-    let target_path = normalize_path(target_dir);
-    if current_path == target_path {
+    let current_location = real_location(&current.data_dir);
+    let target_location = real_location(target_dir);
+    if current_location == target_location {
         return Err(DataDirError::InvalidTarget(
             "target directory must differ from the current data directory".to_string(),
         ));
     }
-    if target_path.starts_with(&current_path) {
+    if target_location.starts_with(&current_location) {
         return Err(DataDirError::InvalidTarget(
             "target directory must not be inside the current data directory".to_string(),
         ));
     }
 
-    fs::create_dir_all(target_dir)?;
-    let target_path = normalize_path(target_dir);
+    // The saved path must keep working when the app later starts from another folder.
+    let target_path = std::path::absolute(target_dir)?;
+    create_private_dir(&target_path)?;
 
     for subdir in &spec.mutable_subdirs {
         let source = current.data_dir.join(subdir);
         if source.is_dir() {
-            let destination = target_path.join(subdir);
-            copy_dir_recursive(&source, &destination)?;
+            copy_dir_keeping_newer(&source, &target_path.join(subdir))?;
         }
     }
 
@@ -325,7 +480,7 @@ pub fn relocate_data_dir(
     Ok(DataDirInfo {
         data_dir: target_path,
         portable: false,
-        source: DataDirSource::Explicit,
+        source: DataDirSource::BootstrapConfig,
         bootstrap_config_path: current.bootstrap_config_path.clone(),
     })
 }
@@ -442,57 +597,78 @@ pub fn prune_by_age_and_size(
     Ok(removed)
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
-    if let Ok(canonical) = fs::canonicalize(path) {
-        return canonical;
-    }
+/// Returns where `path` really points, for comparing two paths.
+///
+/// Resolves links and `..` as far as the path exists, then appends the parts that do not exist
+/// yet. Both sides of a comparison must come from here: a resolved Windows path looks
+/// different from the same path typed by a user.
+fn real_location(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let (mut location, missing) = absolute
+        .ancestors()
+        .find_map(|existing| {
+            let resolved = fs::canonicalize(existing).ok()?;
+            Some((resolved, absolute.strip_prefix(existing).ok()?))
+        })
+        .unwrap_or_else(|| (PathBuf::new(), absolute.as_path()));
 
-    let base = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
-    };
-
-    let mut normalized = PathBuf::new();
-    for component in base.components() {
+    for component in missing.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !normalized.pop() && !normalized.has_root() {
-                    normalized.push("..");
-                }
+                location.pop();
             }
-            other => normalized.push(other.as_os_str()),
+            other => location.push(other),
         }
     }
-    normalized
+    if cfg!(windows) {
+        location = PathBuf::from(location.to_string_lossy().to_lowercase());
+    }
+    location
 }
 
-fn copy_dir_recursive(source: &Path, destination: &Path) -> io::Result<()> {
-    fs::create_dir_all(destination)?;
+/// Copies a folder tree, skipping links and any file that is already as new in `destination`.
+fn copy_dir_keeping_newer(source: &Path, destination: &Path) -> Result<(), DataDirError> {
+    // Also true for the junctions of Windows.
+    if fs::symlink_metadata(destination).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        let reason = format!("`{}` is a link", destination.display());
+        return Err(DataDirError::InvalidTarget(reason));
+    }
+    create_private_dir(destination)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;
-        let source_path = entry.path();
-        let destination_path = destination.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir_recursive(&source_path, &destination_path)?;
-        } else {
-            fs::copy(&source_path, &destination_path)?;
+        let from = entry.path();
+        let to = destination.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_dir_keeping_newer(&from, &to)?;
+        } else if file_type.is_file() && is_newer(&from, &to) {
+            replace_file(&to, |tmp_path| fs::copy(&from, tmp_path).map(|_| ()))?;
         }
     }
     Ok(())
+}
+
+/// Whether `from` changed after `to`; also true when `to` is missing or has no known time.
+fn is_newer(from: &Path, to: &Path) -> bool {
+    let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified());
+    match (modified(from), modified(to)) {
+        (Ok(from), Ok(to)) => from > to,
+        _ => true,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         BOOTSTRAP_CONFIG_FILE, BootstrapConfig, DataDirError, DataDirInfo, DataDirSource,
-        DataDirSpec, default_config_root_from_env, prune_by_age_and_size, prune_old_entries,
-        relocate_data_dir, resolve_data_dir_with_env, write_bytes_atomic,
+        DataDirSpec, create_private_dir, default_config_root_from_env, prune_by_age_and_size,
+        prune_old_entries, relocate_data_dir, resolve_data_dir_with_env, write_bytes_atomic,
+        write_private_bytes_atomic,
     };
     use std::ffi::OsStr;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use tempfile::TempDir;
@@ -524,20 +700,51 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_config_roundtrips_and_defaults() {
+    fn a_damaged_bootstrap_config_is_not_ignored() {
         let temp = TempDir::new().expect("tempdir");
         let path = temp.path().join("config.json");
-
-        assert_eq!(BootstrapConfig::load(&path), BootstrapConfig::default());
+        let load = || BootstrapConfig::load(&path);
+        assert_eq!(load().expect("missing"), BootstrapConfig::default());
 
         let expected = BootstrapConfig {
             data_dir: Some(temp.path().join("custom-data")),
         };
         expected.save(&path).expect("save");
-        assert_eq!(BootstrapConfig::load(&path), expected);
+        assert_eq!(load().expect("saved"), expected);
 
-        fs::write(&path, b"not valid json").expect("write invalid");
-        assert_eq!(BootstrapConfig::load(&path), BootstrapConfig::default());
+        let saved = fs::read_to_string(&path).expect("read");
+        fs::write(&path, format!("\u{feff}{saved}")).expect("write as some editors do");
+        assert_eq!(load().expect("same content"), expected);
+
+        for damaged in ["", "not valid json", r#"{"data_dir": 1}"#] {
+            fs::write(&path, damaged).expect("write damaged");
+            let error = resolve_data_dir_with_env(&make_spec(), None, None, None, temp.path())
+                .expect_err("the data is somewhere else");
+            assert!(error.to_string().contains("config.json"), "{error}");
+        }
+        // Not needed here, so it does not matter.
+        let explicit = Some(temp.path());
+        resolve_data_dir_with_env(&make_spec(), explicit, None, None, temp.path())
+            .expect("chosen at the start");
+    }
+
+    #[test]
+    fn keys_stay_in_the_profile_unless_a_folder_was_chosen() {
+        let info = |source| DataDirInfo {
+            data_dir: PathBuf::from("data"),
+            portable: source == DataDirSource::Portable,
+            source,
+            bootstrap_config_path: PathBuf::from("profile").join(BOOTSTRAP_CONFIG_FILE),
+        };
+        for (source, expected) in [
+            (DataDirSource::Explicit, "data"),
+            (DataDirSource::Env, "data"),
+            (DataDirSource::Portable, "profile"),
+            (DataDirSource::BootstrapConfig, "profile"),
+            (DataDirSource::DefaultOs, "profile"),
+        ] {
+            assert_eq!(info(source).private_dir(), Path::new(expected));
+        }
     }
 
     #[test]
@@ -623,18 +830,21 @@ mod tests {
             Some(&env_dir),
             Some(&exe_dir),
             &config_root,
-        );
+        )
+        .expect("explicit");
         assert_eq!(info.data_dir, explicit);
         assert_eq!(info.source, DataDirSource::Explicit);
         assert!(!info.portable);
 
         let info =
-            resolve_data_dir_with_env(&spec, None, Some(&env_dir), Some(&exe_dir), &config_root);
+            resolve_data_dir_with_env(&spec, None, Some(&env_dir), Some(&exe_dir), &config_root)
+                .expect("environment");
         assert_eq!(info.data_dir, env_dir);
         assert_eq!(info.source, DataDirSource::Env);
         assert!(!info.portable);
 
-        let info = resolve_data_dir_with_env(&spec, None, None, Some(&exe_dir), &config_root);
+        let info = resolve_data_dir_with_env(&spec, None, None, Some(&exe_dir), &config_root)
+            .expect("portable");
         assert_eq!(info.data_dir, portable_dir);
         assert_eq!(info.source, DataDirSource::Portable);
         assert!(info.portable);
@@ -642,7 +852,8 @@ mod tests {
         let non_portable_exe = temp.path().join("other-exe");
         fs::create_dir_all(&non_portable_exe).expect("other exe dir");
         let info =
-            resolve_data_dir_with_env(&spec, None, None, Some(&non_portable_exe), &config_root);
+            resolve_data_dir_with_env(&spec, None, None, Some(&non_portable_exe), &config_root)
+                .expect("configured");
         assert_eq!(info.data_dir, bootstrap_dir);
         assert_eq!(info.source, DataDirSource::BootstrapConfig);
         assert!(!info.portable);
@@ -658,7 +869,8 @@ mod tests {
             None,
             Some(&non_portable_exe),
             &empty_config_root,
-        );
+        )
+        .expect("default");
         assert_eq!(info.data_dir, empty_config_root);
         assert_eq!(info.source, DataDirSource::DefaultOs);
         assert!(!info.portable);
@@ -696,7 +908,7 @@ mod tests {
         let info = relocate_data_dir(&spec, &current, &target).expect("relocate");
         assert_eq!(info.data_dir, target.clone());
         assert!(!info.portable);
-        assert_eq!(info.source, DataDirSource::Explicit);
+        assert_eq!(info.source, DataDirSource::BootstrapConfig);
         assert_eq!(info.bootstrap_config_path, bootstrap_path);
         assert_eq!(
             fs::read(target.join("cache").join("nested").join("entry.bin")).expect("copied cache"),
@@ -708,11 +920,61 @@ mod tests {
         );
         assert!(!target.join("ignored").exists());
         assert_eq!(
-            BootstrapConfig::load(&bootstrap_path),
+            BootstrapConfig::load(&bootstrap_path).expect("saved"),
             BootstrapConfig {
                 data_dir: Some(target)
             }
         );
+    }
+
+    /// Creates a link that needs no special rights, which is a junction on Windows.
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("link");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new(crate::windows_program("cmd"))
+                .args(["/c", "mklink", "/J"])
+                .args([link, target])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .expect("cmd");
+            assert!(status.success());
+        }
+    }
+
+    #[test]
+    fn relocate_does_not_follow_links_in_the_target() {
+        let temp = TempDir::new().expect("tempdir");
+        let dir = |name: &str| {
+            let dir = temp.path().join(name);
+            fs::create_dir_all(&dir).expect("create");
+            dir
+        };
+        let current = DataDirInfo {
+            data_dir: dir("current"),
+            portable: false,
+            source: DataDirSource::DefaultOs,
+            bootstrap_config_path: temp.path().join(BOOTSTRAP_CONFIG_FILE),
+        };
+        fs::write(dir("current/cache").join("a.bin"), b"a").expect("write");
+        let (target, other) = (dir("target"), dir("other"));
+        link_dir(&other, &target.join("cache"));
+
+        let error = relocate_data_dir(&make_spec(), &current, &target).expect_err("a link");
+        assert!(matches!(error, DataDirError::InvalidTarget(_)), "{error}");
+        assert!(!other.join("a.bin").exists());
+        assert!(!current.bootstrap_config_path.exists());
+
+        // The target itself is what the person chose, so it may be one.
+        let linked = temp.path().join("linked");
+        link_dir(&other, &linked);
+        relocate_data_dir(&make_spec(), &current, &linked).expect("relocate");
+        let names: Vec<_> = fs::read_dir(other.join("cache"))
+            .expect("copied")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, ["a.bin"], "no temporary files are left");
     }
 
     #[test]
@@ -737,6 +999,16 @@ mod tests {
             .expect_err("portable rejected");
         assert!(matches!(err, DataDirError::PortableRelocationUnsupported));
 
+        for source in [DataDirSource::Explicit, DataDirSource::Env] {
+            let chosen = DataDirInfo {
+                source,
+                ..current.clone()
+            };
+            let err = relocate_data_dir(&spec, &chosen, &temp.path().join("target"))
+                .expect_err("would come back at the next start");
+            assert!(matches!(err, DataDirError::ChosenAtStart));
+        }
+
         let err = relocate_data_dir(&spec, &current, PathBuf::new().as_path())
             .expect_err("empty rejected");
         assert!(matches!(err, DataDirError::InvalidTarget(_)));
@@ -750,6 +1022,107 @@ mod tests {
         assert!(matches!(err, DataDirError::InvalidTarget(_)));
         assert!(!nested.exists());
         assert!(!bootstrap_path.exists());
+    }
+
+    #[test]
+    fn relocate_accepts_a_sibling_whose_name_extends_the_current_one() {
+        let temp = TempDir::new().expect("tempdir");
+        let current_dir = temp.path().join("data");
+        fs::create_dir_all(current_dir.join("cache")).expect("cache");
+        fs::write(current_dir.join("cache").join("a.bin"), b"a").expect("write");
+        let current = DataDirInfo {
+            data_dir: current_dir,
+            portable: false,
+            source: DataDirSource::DefaultOs,
+            bootstrap_config_path: temp.path().join(BOOTSTRAP_CONFIG_FILE),
+        };
+
+        // `x/../data-2` also checks that `..` is resolved before the folders are compared.
+        let target = temp.path().join("x").join("..").join("data-2");
+        relocate_data_dir(&make_spec(), &current, &target).expect("relocate");
+        assert!(
+            temp.path()
+                .join("data-2")
+                .join("cache")
+                .join("a.bin")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn relocating_back_keeps_files_that_are_newer_in_the_target() {
+        let temp = TempDir::new().expect("tempdir");
+        let (old, new) = (temp.path().join("old"), temp.path().join("new"));
+        let set = |path: PathBuf, text: &str, age_secs: u64| {
+            fs::create_dir_all(path.parent().expect("parent")).expect("create");
+            fs::write(&path, text).expect("write");
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .expect("open")
+                .set_modified(SystemTime::now() - Duration::from_secs(age_secs))
+                .expect("set time");
+        };
+        set(old.join("cache").join("kept"), "older copy", 100);
+        set(new.join("cache").join("kept"), "newer copy", 10);
+        set(old.join("cache").join("updated"), "newer copy", 10);
+        set(new.join("cache").join("updated"), "older copy", 100);
+
+        let current = DataDirInfo {
+            data_dir: old,
+            portable: false,
+            source: DataDirSource::DefaultOs,
+            bootstrap_config_path: temp.path().join(BOOTSTRAP_CONFIG_FILE),
+        };
+        relocate_data_dir(&make_spec(), &current, &new).expect("relocate");
+        for name in ["kept", "updated"] {
+            let text = fs::read_to_string(new.join("cache").join(name)).expect("read");
+            assert_eq!(text, "newer copy", "{name}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_briefly_in_use_is_still_replaced() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 1;
+
+        let temp = TempDir::new().expect("tempdir");
+        let path = temp.path().join("state.json");
+        write_bytes_atomic(&path, b"first").expect("write first");
+        // Like a virus scanner: others may read the file, but not replace it.
+        let reader = fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .expect("open");
+        let closer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            drop(reader);
+        });
+        write_bytes_atomic(&path, b"second").expect("write second");
+        closer.join().expect("join");
+        assert_eq!(fs::read(&path).expect("read"), b"second");
+    }
+
+    #[test]
+    fn private_files_are_written_and_hidden_from_other_users() {
+        let temp = TempDir::new().expect("tempdir");
+        let dir = temp.path().join("keys");
+        let path = dir.join("example.key");
+        create_private_dir(&dir).expect("create");
+        create_private_dir(&dir).expect("creating it again is fine");
+        write_private_bytes_atomic(&path, b"first").expect("write");
+        write_private_bytes_atomic(&path, b"second").expect("replace");
+        assert_eq!(fs::read(&path).expect("read"), b"second");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path| fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode(dir.as_path()), 0o700);
+            assert_eq!(mode(path.as_path()), 0o600);
+        }
     }
 
     #[test]

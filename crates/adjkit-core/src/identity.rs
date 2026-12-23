@@ -1,10 +1,15 @@
 //! Domain-agnostic identity primitives shared across plugins and storage.
 
+use std::collections::hash_map::RandomState;
 use std::fmt;
+use std::hash::BuildHasher;
 use std::str::FromStr;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::names::is_portable_name;
 
 /// Maximum accepted length in bytes for [`PluginId`] and [`AccountId`].
 const MAX_ID_LEN: usize = 64;
@@ -20,8 +25,33 @@ pub enum IdentityError {
     InvalidAccountId(String),
 }
 
-/// Validated plugin identifier: lowercase ASCII `[a-z0-9]` first character,
-/// followed by `[a-z0-9_-]`, at most 64 bytes.
+/// Returns whether `text` is safe as an identifier in URLs, file names, and logs.
+///
+/// Such names have 1 to 64 characters, start with a lowercase letter or digit, and continue
+/// with lowercase letters, digits, `_`, or `-`. The few that Windows reserves, such as `con`, are
+/// refused.
+#[must_use]
+pub fn is_slug(text: &str) -> bool {
+    text.len() <= MAX_ID_LEN
+        && text.starts_with(|first: char| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && text.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
+        && is_portable_name(text)
+}
+
+/// Returns a random identifier of 32 hexadecimal digits.
+///
+/// Good for telling things apart, such as events or runs of an application. It is not made for
+/// secrets like access tokens.
+#[must_use]
+pub fn random_id() -> String {
+    // Every `RandomState` has its own keys, which come from the operating system.
+    let part = || RandomState::new().hash_one(SystemTime::now());
+    format!("{:016x}{:016x}", part(), part())
+}
+
+/// Validated plugin identifier, see [`is_slug`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct PluginId(String);
@@ -31,22 +61,10 @@ impl PluginId {
     ///
     /// # Errors
     ///
-    /// Returns [`IdentityError::InvalidPluginId`] when the input is empty,
-    /// longer than 64 bytes, or contains disallowed characters.
+    /// Returns [`IdentityError::InvalidPluginId`] unless [`is_slug`] accepts the input.
     pub fn new(id: impl Into<String>) -> Result<Self, IdentityError> {
         let id = id.into();
-        if id.is_empty() || id.len() > MAX_ID_LEN {
-            return Err(IdentityError::InvalidPluginId(id));
-        }
-
-        let mut bytes = id.bytes();
-        let first = bytes
-            .next()
-            .ok_or_else(|| IdentityError::InvalidPluginId(id.clone()))?;
-        if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
-            return Err(IdentityError::InvalidPluginId(id));
-        }
-        if !bytes.all(is_allowed_plugin_rest) {
+        if !is_slug(&id) {
             return Err(IdentityError::InvalidPluginId(id));
         }
         Ok(Self(id))
@@ -63,14 +81,6 @@ impl PluginId {
     pub fn into_inner(self) -> String {
         self.0
     }
-}
-
-fn is_allowed_plugin_rest(byte: u8) -> bool {
-    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
-}
-
-fn is_allowed_account_rest(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' || byte == b'.'
 }
 
 impl fmt::Display for PluginId {
@@ -117,7 +127,8 @@ impl FromStr for PluginId {
 
 /// Validated account identifier safe to use as a single path segment.
 ///
-/// Allows ASCII `[A-Za-z0-9_-]` and non-leading internal `.`, at most 64 bytes.
+/// Allows ASCII `[A-Za-z0-9_-]` and single dots in between, at most 64 bytes. Names that Windows
+/// reserves are refused.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct AccountId(String);
@@ -128,23 +139,19 @@ impl AccountId {
     /// # Errors
     ///
     /// Returns [`IdentityError::InvalidAccountId`] when the input is empty,
-    /// longer than 64 bytes, starts with `.`, contains `..`, or contains
-    /// characters outside `[A-Za-z0-9_.-]`.
+    /// longer than 64 bytes, starts or ends with `.`, contains `..` or
+    /// characters outside `[A-Za-z0-9_.-]`, or is a name like `con` that
+    /// Windows reserves.
     pub fn new(id: impl Into<String>) -> Result<Self, IdentityError> {
         let id = id.into();
-        if id.is_empty() || id.len() > MAX_ID_LEN || id.contains("..") {
-            return Err(IdentityError::InvalidAccountId(id));
-        }
-
-        let mut bytes = id.bytes();
-        let first = bytes
-            .next()
-            .ok_or_else(|| IdentityError::InvalidAccountId(id.clone()))?;
-        let valid_first = first.is_ascii_alphanumeric() || first == b'_' || first == b'-';
-        if !valid_first {
-            return Err(IdentityError::InvalidAccountId(id));
-        }
-        if !bytes.all(is_allowed_account_rest) {
+        let is_valid = id.len() <= MAX_ID_LEN
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+            && !id.starts_with('.')
+            && !id.contains("..")
+            && is_portable_name(&id);
+        if !is_valid {
             return Err(IdentityError::InvalidAccountId(id));
         }
         Ok(Self(id))
@@ -220,6 +227,22 @@ pub struct AppIdentity {
     pub env_prefix: String,
 }
 
+impl AppIdentity {
+    /// Derives everything else from the identifier, such as the prefix `SAMPLE_APP` for
+    /// `sample-app`. The fields can be changed afterwards.
+    #[must_use]
+    pub fn new(app_id: impl Into<String>, display_name: impl Into<String>) -> Self {
+        let app_id = app_id.into();
+        Self {
+            display_name: display_name.into(),
+            dir_name: app_id.clone(),
+            portable_dir_name: format!("{app_id}-data"),
+            env_prefix: app_id.to_ascii_uppercase().replace('-', "_"),
+            app_id,
+        }
+    }
+}
+
 /// Kind of telemetry or event source.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -255,7 +278,7 @@ pub struct SourceIdentity {
     pub account_key: Option<String>,
     /// Fencing generation used to reject stale streams, if any.
     pub fencing_generation: Option<u64>,
-    /// Monotonic sequence number within the source.
+    /// Grows with every message. Sources can share one count, so there may be gaps within a source.
     pub sequence: u64,
 }
 
@@ -290,6 +313,15 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn random_ids_differ_and_look_alike() {
+        let ids: std::collections::BTreeSet<String> = (0..1_000).map(|_| random_id()).collect();
+        assert_eq!(ids.len(), 1_000);
+        assert!(ids.iter().all(|id| {
+            id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) && is_slug(id)
+        }));
+    }
+
+    #[test]
     fn plugin_id_accepts_valid_values() {
         for valid in ["a", "example-plugin", "plugin_1", "0abc", &"a".repeat(64)] {
             let id = PluginId::new(valid).expect("valid plugin id");
@@ -309,6 +341,8 @@ mod tests {
             "plugin.name",
             "plugin name",
             "a/b",
+            "con",
+            "lpt1",
             &"a".repeat(65),
         ] {
             assert!(matches!(
@@ -343,6 +377,10 @@ mod tests {
             "a\0b",
             &"a".repeat(65),
             "acct/alpha",
+            // Windows takes these for the folder `a` and for devices.
+            "a.",
+            "NUL",
+            "com1.alpha",
         ] {
             assert!(matches!(
                 AccountId::new(invalid),
@@ -440,6 +478,15 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&custom).expect("serialize"))
                 .expect("deserialize");
         assert_eq!(decoded, custom);
+    }
+
+    #[test]
+    fn an_app_id_is_enough_for_an_identity() {
+        let identity = AppIdentity::new("sample-app", "Sample App");
+        assert_eq!(identity.display_name, "Sample App");
+        assert_eq!(identity.dir_name, "sample-app");
+        assert_eq!(identity.portable_dir_name, "sample-app-data");
+        assert_eq!(identity.env_prefix, "SAMPLE_APP");
     }
 
     #[test]

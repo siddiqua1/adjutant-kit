@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::data_dir::write_bytes_atomic;
+use crate::data_dir::write_private_bytes_atomic;
 use crate::identity::{AccountId, PluginId};
 
 /// Errors returned by account registry operations.
@@ -26,6 +26,15 @@ pub enum AccountError {
         plugin_id: PluginId,
         /// Account identifier that was queried.
         account_id: AccountId,
+    },
+    /// Another account of the plugin has the same identifier in other letters, such as
+    /// `Alpha` and `alpha`. On systems that ignore case, both would share one folder.
+    #[error("account `{account_id}` differs from `{existing}` only in upper and lower case")]
+    SimilarId {
+        /// Account identifier that was refused.
+        account_id: AccountId,
+        /// Account identifier that is already in use.
+        existing: AccountId,
     },
     /// A plugin or account identifier is not a safe single path segment.
     #[error("invalid account storage path segment: {0}")]
@@ -64,6 +73,9 @@ pub struct AccountProfile {
 /// The digest input is length-prefixed to avoid ambiguity:
 /// an 8-byte big-endian length of `namespace`, the UTF-8 bytes of `namespace`,
 /// then the UTF-8 bytes of `raw_key`.
+///
+/// This hides keys that nobody can guess. Short ones, such as a number with ten digits, can be
+/// found by trying all of them, so treat the digest of such a key as private too.
 #[must_use]
 pub fn hash_external_account_key(namespace: &str, raw_key: &str) -> String {
     let mut hasher = Sha256::new();
@@ -134,11 +146,7 @@ impl AccountStore {
     fn persist(&self) -> Result<(), AccountError> {
         let bytes = serde_json::to_vec_pretty(&self.state)
             .map_err(|err| AccountError::Serialization(err.to_string()))?;
-        let path = self.registry_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        write_bytes_atomic(&path, &bytes)?;
+        write_private_bytes_atomic(&self.registry_path(), &bytes)?;
         Ok(())
     }
 
@@ -146,9 +154,21 @@ impl AccountStore {
     ///
     /// # Errors
     ///
-    /// Returns [`AccountError::Serialization`] if the state cannot be encoded,
-    /// or [`AccountError::Io`] if the atomic write fails.
+    /// Returns [`AccountError::SimilarId`] if another account has almost the same identifier,
+    /// [`AccountError::Serialization`] if the state cannot be encoded, or
+    /// [`AccountError::Io`] if the atomic write fails.
     pub fn upsert_account(&mut self, profile: AccountProfile) -> Result<(), AccountError> {
+        let accounts = self.list_for_plugin(&profile.plugin_id);
+        let similar = accounts.into_iter().find(|other| {
+            let (id, other_id) = (profile.id.as_str(), other.id.as_str());
+            id != other_id && id.eq_ignore_ascii_case(other_id)
+        });
+        if let Some(existing) = similar.map(|other| other.id.clone()) {
+            return Err(AccountError::SimilarId {
+                account_id: profile.id,
+                existing,
+            });
+        }
         let key = AccountRegistryState::profile_key(&profile);
         self.state.accounts.insert(key, profile);
         self.persist()
@@ -288,7 +308,7 @@ mod tests {
             display_name: "Alpha".to_string(),
             external_key_hash: None,
             labels: vec!["primary".to_string()],
-            metadata: BTreeMap::from([("tier".to_string(), json!(1))]),
+            metadata: BTreeMap::from([("example".to_string(), json!(1))]),
             created_at_epoch_secs: 1_700_000_000,
             last_seen_epoch_secs: 1_700_000_100,
         }
@@ -364,6 +384,24 @@ mod tests {
             Some(&updated)
         );
         assert_eq!(reloaded.list_for_plugin(&plugin("example-plugin")).len(), 1);
+    }
+
+    #[test]
+    fn two_accounts_never_share_a_folder() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut store = AccountStore::open(dir.path()).expect("open store");
+        for (plugin_id, account_id) in [
+            ("example-plugin", "acct-alpha"),
+            ("other-plugin", "Acct-Alpha"),
+        ] {
+            let profile = sample_profile(plugin_id, account_id);
+            store.upsert_account(profile).expect("upsert");
+        }
+        let error = store
+            .upsert_account(sample_profile("example-plugin", "Acct-Alpha"))
+            .expect_err("the folder is taken");
+        assert!(matches!(error, AccountError::SimilarId { .. }), "{error}");
+        assert_eq!(store.list_for_plugin(&plugin("example-plugin")).len(), 1);
     }
 
     #[test]

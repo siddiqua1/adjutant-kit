@@ -1,8 +1,38 @@
-//! Privacy redaction and violation scanning primitives.
+//! Removes private data from text and JSON, and checks that none is left.
+//!
+//! One [`RedactionPolicy`] serves both sides. The `redact_*` methods clean data before it is
+//! written, and the scans reject anything that cleaning would still change:
+//!
+//! | Data | Clean with | Check with |
+//! |---|---|---|
+//! | JSON document | [`RedactionPolicy::redact_json_value`] | [`RedactionPolicy::scan_for_violations`] |
+//! | Log, plain or JSON lines | [`RedactionPolicy::redact_log`] | [`RedactionPolicy::scan_log_for_violations`] |
+//! | Other text | [`RedactionPolicy::redact_text`] | [`RedactionPolicy::scan_for_violations`] |
+//!
+//! The standard policy knows about credentials and home folders. Add names and values that are
+//! private in your application with the `with_*` methods.
+//!
+//! Most private values are found by the name next to them. No policy can recognize a password
+//! that stands somewhere on its own, so do not write one in the first place.
 
+mod json;
+mod keys;
+mod named;
+mod paths;
+mod rules;
+mod text;
+
+use std::borrow::Cow;
 use std::cmp::Reverse;
+use std::fmt;
+use std::path::Path;
 
-use serde_json::Value;
+use serde::de::IgnoredAny;
+use serde_json::{Map, Value};
+
+use keys::KeyRules;
+use paths::HomeDir;
+use text::percent_decoded;
 
 /// Placeholder used when redacting sensitive values.
 pub const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
@@ -11,30 +41,46 @@ pub const HOME_PLACEHOLDER: &str = "<HOME>";
 
 const DEFAULT_DENY_SUBSTRINGS: [&str; 4] = ["Authorization", "Bearer ", "Set-Cookie", "Cookie:"];
 
-const DEFAULT_DENY_KEY_PARTS: [&str; 9] = [
+const MAX_PASSES: usize = 16;
+
+/// Unmistakable wherever they appear in a word, as in `authtoken`.
+const DEFAULT_DENY_KEY_PARTS: [&str; 21] = [
     "token",
     "password",
+    "passwd",
+    "passphrase",
+    "passcode",
     "secret",
     "cookie",
+    "credential",
+    "signature",
     "api_key",
-    "apikey",
-    "auth",
-    "session_id",
+    "access_key",
     "private_key",
+    "signing_key",
+    "encryption_key",
+    "master_key",
+    "session_key",
+    "authorization",
+    "sessid",
+    "jsessionid",
+    "csrf",
+    "xsrf",
 ];
 
-const SENSITIVE_QUERY_KEYS: [&str; 8] = [
-    "access_token",
-    "session_id",
-    "password",
-    "api_key",
-    "apikey",
-    "secret",
-    "token",
+/// Only meaningful as whole words: `auth` is private, `author` is not.
+const DEFAULT_DENY_KEY_WORDS: [&str; 10] = [
     "auth",
+    "oauth",
+    "jwt",
+    "sid",
+    "session_id",
+    "pass",
+    "pwd",
+    "otp",
+    "totp",
+    "sig",
 ];
-
-const HEADER_PREFIXES: [&str; 3] = ["Authorization:", "Set-Cookie:", "Cookie:"];
 
 /// A privacy scan failure tied to a diagnostics entry.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -42,16 +88,21 @@ const HEADER_PREFIXES: [&str; 3] = ["Authorization:", "Set-Cookie:", "Cookie:"];
 pub struct PrivacyViolation {
     /// Name of the entry containing the violation.
     pub entry: String,
-    /// Human-readable violation reason.
+    /// Human-readable violation reason. Never contains the private value.
     pub reason: String,
 }
 
-/// Policy controlling text and JSON redaction and scanning.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Decides what counts as private in text and JSON.
+///
+/// Field names are compared word by word, so `accessToken`, `access-token`, and `ACCESS_TOKEN`
+/// are all the same name.
+#[derive(Clone, PartialEq, Eq)]
 pub struct RedactionPolicy {
     deny_substrings: Vec<String>,
-    deny_key_parts: Vec<String>,
-    extra_secret_literals: Vec<String>,
+    keys: KeyRules,
+    /// Longest first, so that one secret inside another cannot leave a rest behind.
+    secret_literals: Vec<String>,
+    home_dirs: Vec<HomeDir>,
     redact_home_paths: bool,
     strict_json_keys: bool,
 }
@@ -62,56 +113,55 @@ impl Default for RedactionPolicy {
     }
 }
 
+impl fmt::Debug for RedactionPolicy {
+    /// Shows how many secrets are configured, never the secrets themselves.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RedactionPolicy")
+            .field("deny_substrings", &self.deny_substrings)
+            .field("secret_literals", &self.secret_literals.len())
+            .field("home_dirs", &self.home_dirs.len())
+            .field("redact_home_paths", &self.redact_home_paths)
+            .field("strict_json_keys", &self.strict_json_keys)
+            .finish_non_exhaustive()
+    }
+}
+
 impl RedactionPolicy {
-    /// Creates the default policy with standard deny lists enabled.
+    /// Creates the default policy: credentials, and folders that contain a user name.
     #[must_use]
     pub fn standard() -> Self {
+        let mut keys = KeyRules::default();
+        for part in DEFAULT_DENY_KEY_PARTS {
+            keys.deny_part(part);
+        }
+        for word in DEFAULT_DENY_KEY_WORDS {
+            keys.deny_word(word);
+        }
         Self {
-            deny_substrings: DEFAULT_DENY_SUBSTRINGS
-                .iter()
-                .map(|value| (*value).to_owned())
-                .collect(),
-            deny_key_parts: DEFAULT_DENY_KEY_PARTS
-                .iter()
-                .map(|value| (*value).to_owned())
-                .collect(),
-            extra_secret_literals: Vec::new(),
+            deny_substrings: DEFAULT_DENY_SUBSTRINGS.map(str::to_owned).to_vec(),
+            keys,
+            secret_literals: Vec::new(),
+            home_dirs: Vec::new(),
             redact_home_paths: true,
             strict_json_keys: true,
         }
     }
 
-    /// Returns the case-insensitive substrings that are always denied.
+    /// Creates the default policy and adds the home folder of whoever runs this process.
+    ///
+    /// Use this in applications. It also hides home folders in unusual places, which
+    /// [`Self::standard`] cannot recognize.
     #[must_use]
-    pub fn deny_substrings(&self) -> &[String] {
-        &self.deny_substrings
+    pub fn for_current_user() -> Self {
+        let policy = Self::standard();
+        match std::env::home_dir() {
+            Some(home) => policy.with_home_dir(&home),
+            None => policy,
+        }
     }
 
-    /// Returns the case-insensitive JSON key fragments that mark secrets.
-    #[must_use]
-    pub fn deny_key_parts(&self) -> &[String] {
-        &self.deny_key_parts
-    }
-
-    /// Returns the exact literals that are always treated as secrets.
-    #[must_use]
-    pub fn extra_secret_literals(&self) -> &[String] {
-        &self.extra_secret_literals
-    }
-
-    /// Returns whether home directory prefixes are redacted.
-    #[must_use]
-    pub const fn redacts_home_paths(&self) -> bool {
-        self.redact_home_paths
-    }
-
-    /// Returns whether JSON scans reject sensitive keys outright.
-    #[must_use]
-    pub const fn is_strict_json_keys(&self) -> bool {
-        self.strict_json_keys
-    }
-
-    /// Adds a case-insensitive denied substring.
+    /// Adds text that is never allowed, ignoring case.
     #[must_use]
     pub fn with_deny_substring(mut self, value: impl Into<String>) -> Self {
         let value = value.into();
@@ -121,23 +171,51 @@ impl RedactionPolicy {
         self
     }
 
-    /// Adds a case-insensitive denied JSON key fragment.
+    /// Treats field names as private when one of their words contains `part`.
+    ///
+    /// `with_deny_key_part("voucher")` covers `voucher`, `giftVoucher`, and `voucherid`.
     #[must_use]
-    pub fn with_deny_key_part(mut self, value: impl Into<String>) -> Self {
+    pub fn with_deny_key_part(mut self, part: &str) -> Self {
+        self.keys.deny_part(part);
+        self
+    }
+
+    /// Treats field names as private when they contain `word` as a whole word.
+    ///
+    /// `with_deny_key_word("pin")` covers `pin` and `userPin`, but not `pinned`.
+    #[must_use]
+    pub fn with_deny_key_word(mut self, word: &str) -> Self {
+        self.keys.deny_word(word);
+        self
+    }
+
+    /// Exempts one field name, for example a `token_count` that only holds a number.
+    ///
+    /// The value is still checked like any other text.
+    #[must_use]
+    pub fn with_allowed_key(mut self, name: &str) -> Self {
+        self.keys.allow(name);
+        self
+    }
+
+    /// Adds an exact secret value; empty values are ignored.
+    #[must_use]
+    pub fn with_extra_secret_literal(mut self, value: impl Into<String>) -> Self {
         let value = value.into();
-        if !value.is_empty() && !self.deny_key_parts.contains(&value) {
-            self.deny_key_parts.push(value);
+        if !value.is_empty() && !self.secret_literals.contains(&value) {
+            self.secret_literals.push(value);
+            self.secret_literals
+                .sort_by_key(|literal| Reverse(literal.len()));
         }
         self
     }
 
-    /// Adds an exact secret literal; empty values are ignored.
+    /// Hides `home` in every spelling: `/` or `\`, escaped or not, and any case on Windows.
+    ///
+    /// Paths that do not name a folder, such as `/`, are ignored.
     #[must_use]
-    pub fn with_extra_secret_literal(mut self, value: impl Into<String>) -> Self {
-        let value = value.into();
-        if !value.is_empty() && !self.extra_secret_literals.contains(&value) {
-            self.extra_secret_literals.push(value);
-        }
+    pub fn with_home_dir(mut self, home: &Path) -> Self {
+        self.home_dirs.extend(HomeDir::new(home));
         self
     }
 
@@ -148,36 +226,86 @@ impl RedactionPolicy {
         self
     }
 
-    /// Enables or disables strict JSON key scanning.
+    /// Chooses whether JSON documents may contain a private field name at all.
+    ///
+    /// When strict, which is the default, [`Self::redact_json_value`] drops such fields and
+    /// scans reject them. Otherwise the field stays and only its value is replaced.
     #[must_use]
     pub const fn with_strict_json_keys(mut self, enabled: bool) -> Self {
         self.strict_json_keys = enabled;
         self
     }
 
-    /// Redacts sensitive material from free-form text.
+    /// Returns whether the value of a field with this name is private.
     #[must_use]
-    pub fn redact_text(&self, input: &str) -> String {
-        let mut text = self.redact_extra_literals(input);
-        text = redact_bearer_tokens(&text);
-        text = redact_headers(&text);
-        text = redact_query_params(&text);
-        if self.redact_home_paths {
-            text = redact_home_dirs(&text);
-        }
-        self.redact_deny_substrings(&text)
+    pub fn is_sensitive_key(&self, name: &str) -> bool {
+        self.keys.matches(name)
     }
 
-    /// Recursively redacts sensitive keys and string values in JSON.
+    /// Redacts free-form text. For logs use [`Self::redact_log`], which understands JSON lines.
+    #[must_use]
+    pub fn redact_text(&self, input: &str) -> String {
+        let mut text = input.to_owned();
+        // Removing one thing can uncover another, so repeat until nothing changes. Every change
+        // leaves less text, which takes two or three passes in practice. The limit only makes
+        // sure that logging can never hang.
+        for _ in 0..MAX_PASSES {
+            let mut changed = false;
+            for rule in TextRule::ALL {
+                if let Cow::Owned(redacted) = rule.apply(self, &text) {
+                    text = redacted;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        text
+    }
+
+    /// Redacts one JSON value given as text and keeps the order of its fields.
+    ///
+    /// Private fields stay with a placeholder value, even when the policy is strict. Integers that
+    /// need more than 64 bits are rounded. Returns `None` when `input` is not valid JSON.
+    #[must_use]
+    pub fn redact_json_text(&self, input: &str) -> Option<String> {
+        json::redact(self, input)
+    }
+
+    /// Redacts log text, whether its lines are JSON objects or plain text.
+    #[must_use]
+    pub fn redact_log(&self, log: &str) -> String {
+        let mut output = String::with_capacity(log.len());
+        for (part, is_object) in log_parts(log) {
+            // The last line break stays, or the next line would be glued to this one.
+            let content = part.trim_end_matches(['\n', '\r']);
+            let object = is_object.then(|| self.redact_json_text(content)).flatten();
+            output.push_str(&object.unwrap_or_else(|| self.redact_text(content)));
+            output.push_str(&part[content.len()..]);
+        }
+        output
+    }
+
+    /// Redacts a JSON value in place, including nested values and field names.
+    ///
+    /// The result always passes [`Self::scan_for_violations`], so a strict policy drops private
+    /// fields; see [`Self::with_strict_json_keys`].
     pub fn redact_json_value(&self, value: &mut Value) {
+        self.hide_labeled(value);
         match value {
-            Value::Object(map) => {
-                for (key, entry) in map {
-                    if self.key_is_sensitive(key) {
-                        *entry = Value::String(REDACTED_PLACEHOLDER.to_owned());
-                    } else {
-                        self.redact_json_value(entry);
+            Value::Object(fields) => {
+                for (name, mut field) in std::mem::take(fields) {
+                    let (name, is_secret) = self.redact_name(&name);
+                    if is_secret && self.strict_json_keys {
+                        continue;
                     }
+                    if is_secret {
+                        hide(&mut field);
+                    } else {
+                        self.redact_json_value(&mut field);
+                    }
+                    fields.insert(name, field);
                 }
             }
             Value::Array(items) => {
@@ -185,652 +313,308 @@ impl RedactionPolicy {
                     self.redact_json_value(item);
                 }
             }
-            Value::String(text) => {
-                let redacted = self.redact_text(text);
-                *text = redacted;
+            Value::String(text) => *text = self.redact_text(text),
+            Value::Number(number) => {
+                if self.contains_secret_literal(&number.to_string()) {
+                    *value = Value::from(REDACTED_PLACEHOLDER);
+                }
             }
-            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::Null | Value::Bool(_) => {}
         }
+        // Again, because cutting a secret out of a label can change what the label says.
+        self.hide_labeled(value);
     }
 
-    /// Scans entry bytes for denied substrings, literals, or sensitive JSON keys.
+    /// Checks that an entry contains nothing private.
+    ///
+    /// Entries can be a JSON document, JSON lines, or any other text. Field names are only
+    /// strictly rejected in a JSON document; a log line may keep a field whose value was
+    /// already replaced.
     ///
     /// # Errors
     ///
-    /// Returns a [`PrivacyViolation`] when the entry contains a denied
-    /// substring, literal, or disallowed sensitive JSON key.
+    /// Returns a [`PrivacyViolation`] for the first private value found.
     pub fn scan_for_violations(&self, entry: &str, bytes: &[u8]) -> Result<(), PrivacyViolation> {
         let text = String::from_utf8_lossy(bytes);
-        for substring in &self.deny_substrings {
-            if !substring.is_empty() && contains_ascii_case_insensitive(&text, substring) {
-                return Err(PrivacyViolation {
-                    entry: entry.to_owned(),
-                    reason: format!("contains denied substring `{substring}`"),
-                });
-            }
-        }
-        for literal in &self.extra_secret_literals {
-            if !literal.is_empty() && text.contains(literal.as_str()) {
-                return Err(PrivacyViolation {
-                    entry: entry.to_owned(),
-                    reason: "contains configured secret literal".to_owned(),
-                });
-            }
-        }
-        if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
-            self.scan_json_value(entry, &value)?;
-        }
-        Ok(())
+        let reason = match serde_json::from_str::<Value>(&text) {
+            Ok(document) => self.find_in_json(&document, self.strict_json_keys),
+            Err(_) => self.find_in_log(&text),
+        };
+        report(entry, reason)
     }
 
-    fn key_is_sensitive(&self, key: &str) -> bool {
-        self.deny_key_parts
+    /// Checks log text like [`Self::scan_for_violations`], but never as one JSON document.
+    ///
+    /// Use it for logs, where a file with a single line would otherwise be held to the stricter
+    /// rules for documents.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`PrivacyViolation`] for the first private value found.
+    pub fn scan_log_for_violations(
+        &self,
+        entry: &str,
+        bytes: &[u8],
+    ) -> Result<(), PrivacyViolation> {
+        report(entry, self.find_in_log(&String::from_utf8_lossy(bytes)))
+    }
+
+    /// Redacts a field name and says whether the field's value is private.
+    ///
+    /// Checks the name before and after, because cutting a secret out of a name can leave a
+    /// sensitive word standing on its own.
+    fn redact_name(&self, name: &str) -> (String, bool) {
+        let visible = self.redact_text(name);
+        let is_secret = self.is_sensitive_key(name) || self.is_sensitive_key(&visible);
+        (visible, is_secret)
+    }
+
+    fn contains_secret_literal(&self, text: &str) -> bool {
+        self.secret_literals
             .iter()
-            .any(|part| !part.is_empty() && contains_ascii_case_insensitive(key, part))
+            .any(|literal| text.contains(literal.as_str()))
     }
 
-    fn redact_extra_literals(&self, input: &str) -> String {
-        let mut literals = self
-            .extra_secret_literals
-            .iter()
-            .map(String::as_str)
-            .filter(|literal| !literal.is_empty())
-            .collect::<Vec<_>>();
-        literals.sort_by_key(|literal| Reverse(literal.len()));
-        let mut text = input.to_owned();
-        for literal in literals {
-            if text.contains(literal) {
-                text = text.replace(literal, REDACTED_PLACEHOLDER);
-            }
-        }
-        text
+    /// Returns whether a text says how the value next to it is called, as in
+    /// `["x-api-key", "abc"]`.
+    fn is_secret_label(&self, text: &str) -> bool {
+        named::is_name(text) && self.is_sensitive_key(text)
     }
 
-    fn redact_deny_substrings(&self, input: &str) -> String {
-        let mut patterns = self
-            .deny_substrings
-            .iter()
-            .map(String::as_str)
-            .filter(|pattern| !pattern.is_empty())
-            .collect::<Vec<_>>();
-        patterns.sort_by_key(|pattern| Reverse(pattern.len()));
-        let mut text = input.to_owned();
-        for pattern in patterns {
-            text = replace_ascii_case_insensitive_all(&text, pattern, REDACTED_PLACEHOLDER);
-        }
-        text
+    /// Returns whether the object is like `{"name": "x-api-key", "value": "abc"}`.
+    fn has_secret_label(&self, fields: &Map<String, Value>) -> bool {
+        fields.iter().any(|(name, field)| {
+            named::is_label(name)
+                && field
+                    .as_str()
+                    .is_some_and(|text| self.is_secret_label(text))
+        })
     }
 
-    fn scan_json_value(&self, entry: &str, value: &Value) -> Result<(), PrivacyViolation> {
+    /// Hides the values that a label next to them marks as private.
+    fn hide_labeled(&self, value: &mut Value) {
         match value {
-            Value::Object(map) => {
-                for (key, child) in map {
-                    if self.key_is_sensitive(key) {
-                        let is_redacted = child.is_null()
-                            || matches!(
-                                child,
-                                Value::String(text) if text == REDACTED_PLACEHOLDER
-                            );
-                        if self.strict_json_keys || !is_redacted {
-                            return Err(PrivacyViolation {
-                                entry: entry.to_owned(),
-                                reason: "contains sensitive JSON key".to_owned(),
-                            });
-                        }
-                    }
-                    self.scan_json_value(entry, child)?;
+            Value::Object(fields) if self.has_secret_label(fields) => fields
+                .iter_mut()
+                .filter(|(name, _)| named::is_labeled(name))
+                .for_each(|(_, field)| hide(field)),
+            Value::Array(items) => {
+                for index in self.secret_items(items) {
+                    hide(&mut items[index]);
                 }
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns which items are private because of the item before them, as in
+    /// `["x-api-key", "abc"]` and `["--token", "abc", "--port", "1"]`.
+    fn secret_items(&self, items: &[Value]) -> Vec<usize> {
+        let follows_label = |pair: &[Value]| {
+            let [Value::String(label), item] = pair else {
+                return false;
+            };
+            let belongs_to_label = if named::is_flag(label) {
+                !item.as_str().is_some_and(named::is_flag)
+            } else {
+                items.len() == 2
+            };
+            belongs_to_label && self.is_secret_label(label)
+        };
+        let pairs = items.windows(2).enumerate();
+        pairs
+            .filter(|(_, pair)| follows_label(pair))
+            .map(|(index, _)| index + 1)
+            .collect()
+    }
+
+    fn find_in_log(&self, log: &str) -> Option<String> {
+        log_parts(log).find_map(|(part, is_object)| {
+            let object = is_object.then(|| serde_json::from_str(part).ok()).flatten();
+            match object {
+                Some(object) => self.find_in_json(&object, false),
+                None => self.find_in_text(part),
+            }
+        })
+    }
+
+    fn find_in_json(&self, value: &Value, strict: bool) -> Option<String> {
+        match value {
+            Value::Object(fields) => {
+                let has_label = self.has_secret_label(fields);
+                fields.iter().find_map(|(name, field)| {
+                    if self.is_sensitive_key(name) && (strict || !is_harmless_json(field)) {
+                        let name = self.redact_text(name);
+                        return Some(format!("contains sensitive JSON key `{name}`"));
+                    }
+                    if has_label && named::is_labeled(name) && !is_harmless_json(field) {
+                        return Some(TextRule::NamedValues.reason().to_owned());
+                    }
+                    self.find_in_text(name)
+                        .or_else(|| self.find_in_json(field, strict))
+                })
             }
             Value::Array(items) => {
-                for item in items {
-                    self.scan_json_value(entry, item)?;
+                let mut secret_items = self.secret_items(items).into_iter();
+                if secret_items.any(|index| !is_harmless_json(&items[index])) {
+                    return Some(TextRule::Pairs.reason().to_owned());
                 }
+                items
+                    .iter()
+                    .find_map(|item| self.find_in_json(item, strict))
             }
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+            Value::String(text) => self.find_in_text(text),
+            Value::Number(number) => self.find_in_text(&number.to_string()),
+            Value::Null | Value::Bool(_) => None,
         }
-        Ok(())
+    }
+
+    fn find_in_text(&self, text: &str) -> Option<String> {
+        TextRule::ALL
+            .into_iter()
+            .find(|rule| rule.changes(self, text))
+            .map(|rule| rule.reason().to_owned())
     }
 }
 
-fn find_ascii_case_insensitive(haystack: &str, needle: &str, from: usize) -> Option<usize> {
-    if needle.is_empty() || from > haystack.len() || !haystack.is_char_boundary(from) {
-        return None;
-    }
-    let end = haystack.len().checked_sub(needle.len())?;
-    if from > end {
-        return None;
-    }
-    haystack[from..].char_indices().find_map(|(offset, _)| {
-        let pos = from + offset;
-        if pos > end {
-            return None;
+/// The rules for free-form text, in the order they run.
+#[derive(Clone, Copy)]
+enum TextRule {
+    SecretLiterals,
+    PrivateKeys,
+    UrlCredentials,
+    PrivateHeaders,
+    BearerTokens,
+    NamedValues,
+    Pairs,
+    Flags,
+    Elements,
+    FormFields,
+    HomePaths,
+    EncodedText,
+    DeniedText,
+}
+
+impl TextRule {
+    const ALL: [Self; 13] = [
+        Self::SecretLiterals,
+        Self::PrivateKeys,
+        Self::UrlCredentials,
+        Self::PrivateHeaders,
+        Self::BearerTokens,
+        Self::NamedValues,
+        Self::Pairs,
+        Self::Flags,
+        Self::Elements,
+        Self::FormFields,
+        Self::HomePaths,
+        // After the others, because it removes more than they do.
+        Self::EncodedText,
+        // Last, because the rules above need words like `Authorization` to find what follows.
+        Self::DeniedText,
+    ];
+
+    fn apply<'a>(self, policy: &RedactionPolicy, text: &'a str) -> Cow<'a, str> {
+        let is_sensitive = |name: &str| {
+            policy.is_sensitive_key(name)
+                || percent_decoded(name).is_some_and(|name| policy.is_sensitive_key(&name))
+        };
+        match self {
+            Self::SecretLiterals if policy.contains_secret_literal(text) => {
+                rules::exact_text(text, &policy.secret_literals, false)
+            }
+            Self::PrivateKeys => rules::private_keys(text),
+            Self::UrlCredentials => rules::url_credentials(text),
+            Self::PrivateHeaders => rules::private_headers(text),
+            Self::BearerTokens => rules::bearer_tokens(text),
+            Self::NamedValues => named::named_values(text, is_sensitive),
+            Self::Pairs => named::pairs(text, is_sensitive),
+            Self::Flags => named::flags(text, is_sensitive),
+            Self::Elements => named::elements(text, is_sensitive),
+            Self::FormFields => named::form_fields(text, is_sensitive),
+            Self::HomePaths if policy.redact_home_paths => {
+                paths::home_paths(text, &policy.home_dirs)
+            }
+            Self::EncodedText => rules::encoded_text(text, |meaning| {
+                let mut rules = Self::ALL.into_iter();
+                rules
+                    .any(|rule| !matches!(rule, Self::EncodedText) && rule.changes(policy, meaning))
+            }),
+            Self::DeniedText => rules::exact_text(text, &policy.deny_substrings, true),
+            // There is nothing to look for.
+            Self::SecretLiterals | Self::HomePaths => text.into(),
         }
-        haystack
-            .get(pos..pos + needle.len())
-            .filter(|candidate| candidate.eq_ignore_ascii_case(needle))
-            .map(|_| pos)
+    }
+
+    fn changes(self, policy: &RedactionPolicy, text: &str) -> bool {
+        matches!(self.apply(policy, text), Cow::Owned(_))
+    }
+
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::SecretLiterals => "contains a configured secret",
+            Self::PrivateKeys => "contains a private key",
+            Self::UrlCredentials => "contains a URL with a user name or password",
+            Self::PrivateHeaders => "contains an authorization or cookie header",
+            Self::BearerTokens => "contains a bearer token",
+            Self::NamedValues | Self::Pairs | Self::Flags | Self::Elements | Self::FormFields => {
+                "contains a value whose name marks it as sensitive"
+            }
+            Self::HomePaths => "contains a home folder path",
+            Self::EncodedText => "contains something private in percent-encoded text",
+            Self::DeniedText => "contains denied text",
+        }
+    }
+}
+
+fn report(entry: &str, reason: Option<String>) -> Result<(), PrivacyViolation> {
+    match reason {
+        None => Ok(()),
+        Some(reason) => Err(PrivacyViolation {
+            entry: entry.to_owned(),
+            reason,
+        }),
+    }
+}
+
+/// Splits a log into lines that are JSON objects, marked with `true`, and the text between them.
+///
+/// Neighboring lines of plain text stay together, because a key block spans several.
+fn log_parts(log: &str) -> impl Iterator<Item = (&str, bool)> {
+    let mut rest = log;
+    std::iter::from_fn(move || {
+        let mut lines = rest.split_inclusive('\n');
+        let first = lines.next()?;
+        let is_object = is_json_object(first);
+        let mut len = first.len();
+        if !is_object {
+            let others = lines.take_while(|line| !is_json_object(line));
+            len += others.map(str::len).sum::<usize>();
+        }
+        let (part, after) = rest.split_at(len);
+        rest = after;
+        Some((part, is_object))
     })
 }
 
-fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
-    find_ascii_case_insensitive(haystack, needle, 0).is_some()
+fn is_json_object(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with('{') && line.ends_with('}') && serde_json::from_str::<IgnoredAny>(line).is_ok()
 }
 
-fn replace_ascii_case_insensitive_all(haystack: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() {
-        return haystack.to_owned();
+fn hide(value: &mut Value) {
+    if !is_harmless_json(value) {
+        *value = Value::from(REDACTED_PLACEHOLDER);
     }
-    let mut output = String::with_capacity(haystack.len());
-    let mut cursor = 0;
-    while let Some(pos) = find_ascii_case_insensitive(haystack, needle, cursor) {
-        output.push_str(&haystack[cursor..pos]);
-        output.push_str(replacement);
-        cursor = pos + needle.len();
-    }
-    output.push_str(&haystack[cursor..]);
-    output
 }
 
-fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
-    value
-        .get(..prefix.len())
-        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(prefix))
-}
-
-fn redact_bearer_tokens(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut cursor = 0;
-    let mut search = 0;
-    while let Some(start) = find_ascii_case_insensitive(input, "Bearer", search) {
-        let after_bearer = start + "Bearer".len();
-        let rest = &input[after_bearer..];
-        let ws_len = rest
-            .chars()
-            .take_while(|c| *c == ' ' || *c == '\t')
-            .map(char::len_utf8)
-            .sum::<usize>();
-        if ws_len == 0 {
-            search = after_bearer;
-            continue;
-        }
-        let token_start = after_bearer + ws_len;
-        let token_rest = &input[token_start..];
-        let token_len = token_rest
-            .find(char::is_whitespace)
-            .unwrap_or(token_rest.len());
-        if token_len == 0 {
-            search = after_bearer;
-            continue;
-        }
-        output.push_str(&input[cursor..start]);
-        output.push_str("[REDACTED_BEARER]");
-        cursor = token_start + token_len;
-        search = cursor;
+fn is_harmless_json(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(_) => true,
+        Value::String(text) => rules::is_harmless(text),
+        Value::Number(_) | Value::Array(_) | Value::Object(_) => false,
     }
-    output.push_str(&input[cursor..]);
-    output
-}
-
-fn redact_headers(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut cursor = 0;
-    loop {
-        let next = HEADER_PREFIXES
-            .iter()
-            .filter_map(|prefix| find_ascii_case_insensitive(input, prefix, cursor))
-            .min();
-        let Some(start) = next else {
-            break;
-        };
-        output.push_str(&input[cursor..start]);
-        output.push_str("[REDACTED_HEADER]");
-        let rest = &input[start..];
-        let line_len = rest.find(['\r', '\n']).unwrap_or(rest.len());
-        cursor = start + line_len;
-    }
-    output.push_str(&input[cursor..]);
-    output
-}
-
-fn redact_query_params(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut cursor = 0;
-    let mut search = 0;
-    while let Some((_, value_start)) = find_sensitive_param(input, search) {
-        let quote = input[value_start..]
-            .chars()
-            .next()
-            .filter(|c| matches!(c, '"' | '\''));
-        let mut replacement_start = value_start;
-        let value_end = if let Some(quote_char) = quote {
-            replacement_start += quote_char.len_utf8();
-            let rest = &input[replacement_start..];
-            let closing = rest.find(quote_char).unwrap_or(rest.len());
-            replacement_start + closing
-        } else {
-            input[replacement_start..]
-                .char_indices()
-                .find(|(_, c)| is_query_value_terminator(*c))
-                .map_or(input.len(), |(index, _)| replacement_start + index)
-        };
-        output.push_str(&input[cursor..replacement_start]);
-        output.push_str(REDACTED_PLACEHOLDER);
-        cursor = value_end;
-        search = value_end;
-    }
-    output.push_str(&input[cursor..]);
-    output
-}
-
-fn find_sensitive_param(input: &str, from: usize) -> Option<(usize, usize)> {
-    let mut best: Option<(usize, usize)> = None;
-    for key in SENSITIVE_QUERY_KEYS {
-        let mut search = from;
-        while let Some(pos) = find_ascii_case_insensitive(input, key, search) {
-            let key_end = pos + key.len();
-            let boundary_ok = input
-                .get(..pos)
-                .and_then(|prefix| prefix.chars().next_back())
-                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
-            if boundary_ok && input[key_end..].starts_with('=') {
-                if best.is_none_or(|(best_pos, _)| pos < best_pos) {
-                    best = Some((pos, key_end + 1));
-                }
-                break;
-            }
-            search = key_end;
-        }
-    }
-    best
-}
-
-fn is_query_value_terminator(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '&' | '"' | '\'')
-}
-
-fn redact_home_dirs(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut cursor = 0;
-    while let Some((start, user_end)) = find_home_path(input, cursor) {
-        output.push_str(&input[cursor..start]);
-        output.push_str(HOME_PLACEHOLDER);
-        cursor = user_end;
-    }
-    output.push_str(&input[cursor..]);
-    output
-}
-
-fn find_home_path(input: &str, from: usize) -> Option<(usize, usize)> {
-    let tail = input.get(from..)?;
-    for (offset, _) in tail.char_indices() {
-        let pos = from + offset;
-        if !is_path_boundary(input, pos) {
-            continue;
-        }
-        let rest = &input[pos..];
-        for prefix in ["/home/", "/Users/"] {
-            if starts_with_ignore_ascii_case(rest, prefix) {
-                let after = pos + prefix.len();
-                let len = username_len(&input[after..]);
-                if len > 0 {
-                    return Some((pos, after + len));
-                }
-            }
-        }
-        if let Some(end) = windows_home_end(input, pos) {
-            return Some((pos, end));
-        }
-    }
-    None
-}
-
-fn windows_home_end(input: &str, pos: usize) -> Option<usize> {
-    let rest = &input[pos..];
-    let drive = rest.chars().next()?;
-    if !drive.is_ascii_alphabetic() {
-        return None;
-    }
-    let after_drive = pos + drive.len_utf8();
-    if input.get(after_drive..)?.chars().next()? != ':' {
-        return None;
-    }
-    let after_colon = after_drive + 1;
-    let separator = input.get(after_colon..)?.chars().next()?;
-    if separator != '\\' && separator != '/' {
-        return None;
-    }
-    let users_pos = after_colon + separator.len_utf8();
-    let prefix = if separator == '\\' {
-        "Users\\"
-    } else {
-        "Users/"
-    };
-    let candidate = input.get(users_pos..users_pos + prefix.len())?;
-    if !candidate.eq_ignore_ascii_case(prefix) {
-        return None;
-    }
-    let after_users = users_pos + prefix.len();
-    let len = username_len(&input[after_users..]);
-    if len == 0 {
-        return None;
-    }
-    Some(after_users + len)
-}
-
-fn is_path_boundary(input: &str, pos: usize) -> bool {
-    input[..pos]
-        .chars()
-        .next_back()
-        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
-}
-
-fn username_len(rest: &str) -> usize {
-    rest.char_indices()
-        .find(|(_, c)| is_username_terminator(*c))
-        .map_or(rest.len(), |(index, _)| index)
-}
-
-fn is_username_terminator(c: char) -> bool {
-    c.is_whitespace()
-        || matches!(
-            c,
-            '/' | '\\' | '"' | '\'' | ',' | ';' | ':' | ')' | ']' | '}'
-        )
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{HOME_PLACEHOLDER, PrivacyViolation, REDACTED_PLACEHOLDER, RedactionPolicy};
-
-    fn as_strs(values: &[String]) -> Vec<&str> {
-        values.iter().map(String::as_str).collect()
-    }
-
-    #[test]
-    fn standard_policy_matches_default_and_exposes_defaults() {
-        let policy = RedactionPolicy::standard();
-        assert_eq!(policy, RedactionPolicy::default());
-        assert_eq!(
-            as_strs(policy.deny_substrings()),
-            vec!["Authorization", "Bearer ", "Set-Cookie", "Cookie:"]
-        );
-        assert_eq!(
-            as_strs(policy.deny_key_parts()),
-            vec![
-                "token",
-                "password",
-                "secret",
-                "cookie",
-                "api_key",
-                "apikey",
-                "auth",
-                "session_id",
-                "private_key"
-            ]
-        );
-        assert_eq!(as_strs(policy.extra_secret_literals()), Vec::<&str>::new());
-        assert!(policy.redacts_home_paths());
-        assert!(policy.is_strict_json_keys());
-    }
-
-    #[test]
-    fn builders_configure_policy_and_ignore_empty_values() {
-        let policy = RedactionPolicy::standard()
-            .with_deny_substring("CustomSecret")
-            .with_deny_substring("")
-            .with_deny_key_part("credential")
-            .with_extra_secret_literal("sample-jwt-abc")
-            .with_extra_secret_literal("")
-            .with_redact_home_paths(false)
-            .with_strict_json_keys(false);
-        assert!(as_strs(policy.deny_substrings()).contains(&"CustomSecret"));
-        assert!(as_strs(policy.deny_key_parts()).contains(&"credential"));
-        assert_eq!(
-            as_strs(policy.extra_secret_literals()),
-            vec!["sample-jwt-abc"]
-        );
-        assert!(!policy.redacts_home_paths());
-        assert!(!policy.is_strict_json_keys());
-    }
-
-    #[test]
-    fn redacts_headers_to_end_of_line() {
-        let policy = RedactionPolicy::standard();
-        assert_eq!(
-            policy.redact_text("Authorization: Bearer secret_token_123\nstatus=ok"),
-            "[REDACTED_HEADER]\nstatus=ok"
-        );
-        assert_eq!(
-            policy.redact_text("Proxy: 1\r\nset-cookie: sid=secret_token_123\r\nnext"),
-            "Proxy: 1\r\n[REDACTED_HEADER]\r\nnext"
-        );
-        assert_eq!(
-            policy.redact_text("cookie: theme=dark"),
-            "[REDACTED_HEADER]"
-        );
-    }
-
-    #[test]
-    fn redacts_bearer_tokens_case_insensitively() {
-        let policy = RedactionPolicy::standard();
-        assert_eq!(
-            policy.redact_text("prefix bearer secret_token_123 suffix"),
-            "prefix [REDACTED_BEARER] suffix"
-        );
-        assert_eq!(
-            policy.redact_text("Bearer\tsample-token\tnext"),
-            "[REDACTED_BEARER]\tnext"
-        );
-        assert_eq!(policy.redact_text("Bearer "), "[REDACTED]");
-    }
-
-    #[test]
-    fn redacts_query_and_form_secret_params() {
-        let policy = RedactionPolicy::standard();
-        let input = "https://example.test/search?token=secret_token_123&access_token=sample-token&api_key=k1&apikey=k2&secret=k3&password=k4&session_id=k5&auth=k6&page=2";
-        let expected = "https://example.test/search?token=[REDACTED]&access_token=[REDACTED]&api_key=[REDACTED]&apikey=[REDACTED]&secret=[REDACTED]&password=[REDACTED]&session_id=[REDACTED]&auth=[REDACTED]&page=2";
-        assert_eq!(policy.redact_text(input), expected);
-        assert_eq!(
-            policy.redact_text("PASSWORD=abc123&user=acct_alpha"),
-            "PASSWORD=[REDACTED]&user=acct_alpha"
-        );
-        assert_eq!(
-            policy.redact_text("auth=secret value tail"),
-            "auth=[REDACTED] value tail"
-        );
-        assert_eq!(
-            policy.redact_text(r#"token="secret token 123"&next=1"#),
-            r#"token="[REDACTED]"&next=1"#
-        );
-        assert_eq!(
-            policy.redact_text("mytoken=plain&user=acct_alpha"),
-            "mytoken=plain&user=acct_alpha"
-        );
-    }
-
-    #[test]
-    fn redacts_home_paths_on_unix_macos_and_windows() {
-        let policy = RedactionPolicy::standard();
-        assert_eq!(
-            policy.redact_text("path /home/acct-alpha/app/config.json done"),
-            "path <HOME>/app/config.json done"
-        );
-        assert_eq!(
-            policy.redact_text("/Users/acct-alpha/Library/file"),
-            "<HOME>/Library/file"
-        );
-        assert_eq!(
-            policy.redact_text(r"C:\Users\acct-alpha\AppData\Local\file"),
-            r"<HOME>\AppData\Local\file"
-        );
-        assert_eq!(
-            policy.redact_text("opens C:/Users/acct-alpha/file"),
-            "opens <HOME>/file"
-        );
-        assert_eq!(
-            policy.redact_text("/srv/home/acct-alpha/file"),
-            "/srv/home/acct-alpha/file"
-        );
-        let disabled = RedactionPolicy::standard().with_redact_home_paths(false);
-        assert_eq!(
-            disabled.redact_text("/home/acct-alpha/app"),
-            "/home/acct-alpha/app"
-        );
-    }
-
-    #[test]
-    fn redacts_custom_literals_longest_first_and_remaining_deny_substrings() {
-        let policy = RedactionPolicy::standard()
-            .with_extra_secret_literal("sample-jwt")
-            .with_extra_secret_literal("sample-jwt-abc")
-            .with_deny_substring("X-Custom-Auth");
-        assert_eq!(
-            policy.redact_text("token sample-jwt-abc and sample-jwt"),
-            "token [REDACTED] and [REDACTED]"
-        );
-        assert_eq!(
-            policy.redact_text("x-custom-auth value"),
-            "[REDACTED] value"
-        );
-        assert_eq!(
-            policy.redact_text("authorization without colon"),
-            "[REDACTED] without colon"
-        );
-    }
-
-    #[test]
-    fn redacts_json_values_and_sensitive_keys_recursively() {
-        let policy = RedactionPolicy::standard().with_strict_json_keys(false);
-        let mut value = serde_json::json!({
-            "user": "acct_alpha",
-            "password": "secret_token_123",
-            "nested": {
-                "api_key": "key-123",
-                "note": "Bearer sample-token"
-            },
-            "items": [
-                {"session_id": "sess_001"},
-                "path /home/acct-alpha/file"
-            ]
-        });
-        policy.redact_json_value(&mut value);
-        assert_eq!(value["user"], "acct_alpha");
-        assert_eq!(value["password"], REDACTED_PLACEHOLDER);
-        assert_eq!(value["nested"]["api_key"], REDACTED_PLACEHOLDER);
-        assert_eq!(value["nested"]["note"], "[REDACTED_BEARER]");
-        assert_eq!(value["items"][0]["session_id"], REDACTED_PLACEHOLDER);
-        assert_eq!(value["items"][1], format!("path {HOME_PLACEHOLDER}/file"));
-        let bytes = serde_json::to_vec(&value).expect("json serialization succeeds");
-        assert!(policy.scan_for_violations("data.json", &bytes).is_ok());
-    }
-
-    #[test]
-    fn scan_reports_denied_substrings_case_insensitively() {
-        let policy = RedactionPolicy::standard();
-        let violation = policy
-            .scan_for_violations("test.txt", b"x Authorization: secret")
-            .expect_err("header must be denied");
-        assert_eq!(violation.entry, "test.txt");
-        assert!(violation.reason.contains("denied substring"));
-        assert!(violation.to_string().contains("test.txt"));
-        assert!(policy.scan_for_violations("link", b"bearer value").is_err());
-        assert!(policy.scan_for_violations("plain", b"hello world").is_ok());
-    }
-
-    #[test]
-    fn scan_checks_extra_literals_exactly() {
-        let policy = RedactionPolicy::standard().with_extra_secret_literal("sample-jwt-abc");
-        assert!(
-            policy
-                .scan_for_violations("entry", b"prefix sample-jwt-abc suffix")
-                .is_err()
-        );
-        assert!(
-            policy
-                .scan_for_violations("entry", b"sample-jwt-xyz")
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn scan_handles_json_strict_and_non_strict_key_rules() {
-        let strict = RedactionPolicy::standard();
-        let relaxed = RedactionPolicy::standard()
-            .with_strict_json_keys(false)
-            .with_deny_key_part("credential");
-        assert!(
-            strict
-                .scan_for_violations("data.json", br#"{"token":"[REDACTED]"}"#)
-                .is_err()
-        );
-        assert!(
-            relaxed
-                .scan_for_violations("data.json", br#"{"token":"[REDACTED]"}"#)
-                .is_ok()
-        );
-        assert!(
-            relaxed
-                .scan_for_violations("data.json", br#"{"token":null}"#)
-                .is_ok()
-        );
-        assert!(
-            relaxed
-                .scan_for_violations("data.json", br#"{"token":"plain"}"#)
-                .is_err()
-        );
-        assert!(
-            relaxed
-                .scan_for_violations("data.json", br#"{"credential":"[REDACTED]"}"#)
-                .is_ok()
-        );
-        assert!(
-            relaxed
-                .scan_for_violations("data.json", br#"{"outer":[{"secret":"plain"}]}"#)
-                .is_err()
-        );
-        assert!(
-            relaxed
-                .scan_for_violations("data.json", br#"{"ok":"value"}"#)
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn redaction_is_idempotent_and_passes_scans() {
-        let policy = RedactionPolicy::standard()
-            .with_extra_secret_literal("sample-jwt-abc")
-            .with_deny_substring("X-Custom-Auth");
-        let samples = [
-            "Authorization: Bearer secret_token_123\nnext",
-            "GET /?token=secret_token_123&auth=sample-jwt-abc HTTP/1.1",
-            "Cookie: theme=dark; token=secret_token_123",
-            "Bearer sample-token and /home/acct-alpha/file",
-            r"C:\Users\acct-alpha\file and sample-jwt-abc",
-            "x-custom-auth marker",
-            "plain text without secrets",
-        ];
-        for sample in samples {
-            let once = policy.redact_text(sample);
-            let twice = policy.redact_text(&once);
-            assert_eq!(once, twice, "not idempotent for {sample:?}");
-            assert!(
-                policy
-                    .scan_for_violations("test.txt", once.as_bytes())
-                    .is_ok(),
-                "violations remain for {sample:?}: {once}"
-            );
-        }
-    }
-
-    #[test]
-    fn privacy_violation_formats_entry_and_reason() {
-        let violation = PrivacyViolation {
-            entry: "test.txt".to_owned(),
-            reason: "example".to_owned(),
-        };
-        assert_eq!(
-            violation.to_string(),
-            "privacy violation in `test.txt`: example"
-        );
-    }
-}
+mod tests;

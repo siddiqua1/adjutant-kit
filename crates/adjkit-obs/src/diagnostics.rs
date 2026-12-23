@@ -422,7 +422,7 @@ mod tests {
         match err {
             DiagnosticsError::PrivacyViolation(violation) => {
                 assert_eq!(violation.entry, "notes/raw.txt");
-                assert!(violation.reason.contains("denied substring"));
+                assert!(!violation.reason.contains("secret-token-123"));
             }
             DiagnosticsError::Build(reason) => {
                 panic!("unexpected build error: {reason}")
@@ -487,7 +487,7 @@ mod tests {
         match raw_err {
             DiagnosticsError::PrivacyViolation(violation) => {
                 assert_eq!(violation.entry, "logs/raw.bin");
-                assert!(violation.reason.contains("denied substring"));
+                assert!(!violation.reason.contains("sid=secret"));
             }
             DiagnosticsError::Build(reason) => {
                 panic!("unexpected build error: {reason}")

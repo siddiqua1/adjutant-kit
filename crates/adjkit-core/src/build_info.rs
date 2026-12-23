@@ -127,6 +127,28 @@ fn short_sha(git_sha: &str) -> String {
     sha.chars().take(7).collect()
 }
 
+/// Describes the build of the package that uses this macro, as a [`BuildInfo`].
+///
+/// The version comes from its `Cargo.toml`. Call `adjkit_build::emit_build_info` in its `build.rs`
+/// to add the commit, whether there were uncommitted changes, and the profile.
+///
+/// ```
+/// let build = adjkit_core::build_info!();
+/// assert!(!build.version.is_empty());
+/// ```
+#[macro_export]
+macro_rules! build_info {
+    () => {
+        $crate::BuildInfo::from_parts(
+            ::core::env!("CARGO_PKG_VERSION"),
+            ::core::option_env!("ADJKIT_GIT_SHA").unwrap_or("unknown"),
+            ::core::option_env!("ADJKIT_GIT_TREE_STATE").unwrap_or("unknown"),
+            ::core::option_env!("ADJKIT_PROFILE").unwrap_or("unknown"),
+            ::core::option_env!("ADJKIT_UI_STAMP"),
+        )
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
