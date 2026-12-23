@@ -24,7 +24,9 @@ jobs:
       # The other systems still tell something when one of them fails.
       fail-fast: false
       matrix:
-        system: [windows-latest, ubuntu-latest, macos-latest]
+        # GitHub has too few ARM Macs: jobs for `macos-latest` wait for a long time and are then
+        # cancelled.
+        system: [windows-latest, ubuntu-latest, macos-26-intel]
     defaults:
       run:
         shell: bash
