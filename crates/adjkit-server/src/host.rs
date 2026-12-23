@@ -30,13 +30,14 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
 
+use crate::ending::Ending;
 use crate::program::ThisProgram;
 #[cfg(feature = "updates")]
 use crate::updates::{self, UpdateSource};
 use crate::{LiveState, OriginGuard, Settings, Site, desktop, lock};
 
-/// Windows ends a process about five seconds after its window was closed.
-const SHUTDOWN_TIME: Duration = Duration::from_secs(4);
+/// How long tasks may take to clean up, unless the application says something else.
+const SHUTDOWN_TIME: Duration = Duration::from_secs(10);
 /// How long a restarted application waits until its predecessor has let go of the port.
 const HANDOVER_TIME: Duration = Duration::from_secs(10);
 /// Pause between updates of a topic. The job list, for one, can change many times per second.
@@ -115,6 +116,8 @@ pub struct HostConfig {
     ///
     /// Keys do not belong in there, see [`Host::private_dir`].
     pub data_folders: Vec<String>,
+    /// How long tasks may take to clean up at the end, see [`run`]. Ten seconds by default.
+    pub shutdown_time: Duration,
 }
 
 impl HostConfig {
@@ -135,6 +138,7 @@ impl HostConfig {
             #[cfg(feature = "updates")]
             updates: None,
             data_folders: Vec::new(),
+            shutdown_time: SHUTDOWN_TIME,
         }
     }
 
@@ -247,7 +251,8 @@ impl Host {
         format!("http://{}", from_this_computer(self.address))
     }
 
-    /// Stops the application. Requests that are being answered are finished first.
+    /// Stops the application. Requests that are being answered are finished first, unless they take
+    /// longer than [`HostConfig::shutdown_time`].
     pub fn request_stop(&self, reason: StopReason) {
         self.stop.send_replace(Some(reason));
     }
@@ -338,18 +343,19 @@ impl RunningHost {
             log_filter: LogFilter::default(),
             program: Arc::new(ThisProgram::new(&config.app.env_prefix)),
             is_restart: false,
+            tasks: TaskGroup::new(),
         };
-        Self::start_in(process, config, setup).await
+        let shutdown_time = config.shutdown_time;
+        let (running, entrance) = Self::open(process, config).await?;
+        if let Err(error) = running.set_up(entrance, setup).await {
+            running.shutdown(shutdown_time).await;
+            return Err(HostError::Setup(error));
+        }
+        Ok(running)
     }
 
-    async fn start_in<Setup>(
-        process: Process,
-        config: HostConfig,
-        setup: Setup,
-    ) -> Result<Self, HostError>
-    where
-        Setup: AsyncFnOnce(Host) -> Result<Site, SetupError>,
-    {
+    /// Listens, but does not answer yet.
+    async fn open(process: Process, config: HostConfig) -> Result<(Self, Entrance), HostError> {
         let address = config.address();
         let bind_error = |source| HostError::Bind { address, source };
         let listener = listen(address, process.is_restart)
@@ -367,17 +373,19 @@ impl RunningHost {
         let running = Self {
             host: build_host(process, config, address)?,
         };
-        let host = &running.host;
-        publish_common_topics(host);
+        publish_common_topics(&running.host);
+        Ok((running, Entrance { listener, guard }))
+    }
 
-        let site = match setup(host.clone()).await {
-            Ok(site) => site,
-            Err(error) => {
-                running.shutdown(SHUTDOWN_TIME).await;
-                return Err(HostError::Setup(error));
-            }
-        };
-        let router = site.into_router(host, guard);
+    /// Starts the application itself, and then answers requests.
+    async fn set_up<Setup>(&self, entrance: Entrance, setup: Setup) -> Result<(), SetupError>
+    where
+        Setup: AsyncFnOnce(Host) -> Result<Site, SetupError>,
+    {
+        let Entrance { listener, guard } = entrance;
+        let host = &self.host;
+        let address = host.address;
+        let router = setup(host.clone()).await?.into_router(host, guard);
         let stop = host.tasks.token();
         host.tasks.spawn("http-server", async move {
             let served = axum::serve(listener, router)
@@ -393,7 +401,7 @@ impl RunningHost {
                 "every device in the network can use this application, there is no password"
             );
         }
-        Ok(running)
+        Ok(())
     }
 
     /// Returns the shared parts of the application.
@@ -419,9 +427,6 @@ impl RunningHost {
     /// end in time.
     pub async fn shutdown(self, grace: Duration) -> Vec<String> {
         let stuck = self.host.tasks.shutdown(grace).await;
-        if !stuck.is_empty() {
-            tracing::warn!(?stuck, "some tasks did not stop in time");
-        }
         self.host.finish_move();
         stuck
     }
@@ -439,6 +444,13 @@ struct Process {
     log_filter: LogFilter,
     program: Arc<ThisProgram>,
     is_restart: bool,
+    tasks: TaskGroup,
+}
+
+/// Where requests come in.
+struct Entrance {
+    listener: TcpListener,
+    guard: OriginGuard,
 }
 
 async fn listen(address: SocketAddr, is_restart: bool) -> io::Result<TcpListener> {
@@ -479,7 +491,7 @@ fn build_host(
             config.telemetry_schema,
         )
     })?;
-    let tasks = TaskGroup::new();
+    let tasks = process.tasks;
     let scheduler = Scheduler::new(&tasks);
     #[cfg(feature = "telemetry-http")]
     if let Err(error) = telemetry.start_uploads(&scheduler) {
@@ -587,8 +599,26 @@ fn spawn_until_stopped(host: &Host, name: &str, task: impl Future<Output = ()> +
 /// Runs an application until it is stopped. This is all that `main` has to do.
 ///
 /// It sets up logging, starts the server, opens the browser, and stops everything in order when
-/// the window is closed or the system shuts down. `setup` starts the application itself and
-/// returns what it offers over HTTP.
+/// somebody wants that. `setup` starts the application itself and returns what it offers over
+/// HTTP.
+///
+/// # The end
+///
+/// Ctrl+C, a closed window, and [`Host::request_stop`] cancel the token of [`Host::tasks`]. Then
+/// the tasks have [`HostConfig::shutdown_time`] to clean up. Pressing Ctrl+C again does not cut
+/// this short, it only shows which tasks are still busy. If one of them takes too long, the log
+/// contains its name, and the exit code is not 0.
+///
+/// - Ctrl+C also works while `setup` is still running. The tasks it has started so far clean up
+///   right away, and `setup` itself has to return within the same time.
+/// - After Ctrl+C during a restart, the application does not start again.
+/// - After the window was closed, there are never more than four seconds, because Windows ends the
+///   process one second later.
+/// - When somebody logs off or shuts down the computer, Windows just ends the process. It only
+///   tells programs that have a window or do without `user32.dll`, which libraries of this kit
+///   need. So repair at every start what the last run may have left behind. To clean up in time,
+///   an application needs a hidden window that answers `WM_QUERYENDSESSION`, calls
+///   [`Host::request_stop`], and waits for the end of the process.
 pub fn run<Setup>(config: HostConfig, setup: Setup) -> ExitCode
 where
     Setup: AsyncFnOnce(Host) -> Result<Site, SetupError>,
@@ -613,25 +643,48 @@ where
         log_filter: log.filter(),
         is_restart: program.is_restart(),
         program: Arc::new(program),
+        tasks: TaskGroup::new(),
     };
-    match run_until_stopped(process, config, setup) {
-        Ok(None) => ExitCode::SUCCESS,
-        Ok(Some(host)) => {
-            // The next step may replace this process, so everything has to be written by then.
-            drop(log);
-            match start_again(&host) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    let _ = writeln!(io::stderr(), "cannot restart: {error}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+    let tasks = process.tasks.clone();
+    let ending = Ending::new(&config.app.display_name, tasks, config.shutdown_time);
+    if let Err(error) = ending.listen_for_signals() {
+        tracing::warn!(%error, "cannot react to Ctrl+C");
+    }
+    let ended = match run_until_stopped(process, config, setup, &ending) {
+        Ok(ended) => ended,
         Err(error) => {
             tracing::error!("{error}");
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
         }
+    };
+    // Somebody who presses Ctrl+C during a restart does not want another start.
+    if let Some(host) = ended.restart.filter(|_| !ending.was_asked()) {
+        // The next step may replace this process, so everything has to be written by then.
+        drop(log);
+        if let Err(error) = start_again(&host) {
+            let _ = writeln!(io::stderr(), "cannot restart: {error}");
+            return ExitCode::FAILURE;
+        }
+    } else if !ended.is_clean {
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
+}
+
+/// How an application ended.
+struct Ended {
+    /// The application if it should start again.
+    restart: Option<Host>,
+    /// Whether everything was cleaned up in time.
+    is_clean: bool,
+}
+
+impl Ended {
+    /// There was nothing to clean up.
+    const AT_ONCE: Self = Self {
+        restart: None,
+        is_clean: true,
+    };
 }
 
 /// Starts the application again, and the new version if there was an update.
@@ -645,12 +698,12 @@ fn start_again(host: &Host) -> Result<(), SetupError> {
     Ok(())
 }
 
-/// Returns the application if it should start again.
 fn run_until_stopped<Setup>(
     process: Process,
     config: HostConfig,
     setup: Setup,
-) -> Result<Option<Host>, HostError>
+    ending: &Ending,
+) -> Result<Ended, HostError>
 where
     Setup: AsyncFnOnce(Host) -> Result<Site, SetupError>,
 {
@@ -668,18 +721,42 @@ where
 
     let runtime = tokio::runtime::Runtime::new().map_err(HostError::Runtime)?;
     let result = runtime.block_on(async {
-        let running = RunningHost::start_in(process, config, setup).await?;
-        let version = &running.host.info.build.version;
-        tracing::info!(version, address = %running.host.address, "started");
-        show(&running.host.url(), "is running at");
-        let reason = tokio::select! {
-            reason = running.stop_requested() => reason,
-            () = exit_signal() => StopReason::Exit,
+        let (running, entrance) = tokio::select! {
+            opened = RunningHost::open(process, config) => opened?,
+            () = ending.asked() => return Ok(Ended::AT_ONCE),
         };
+        let started = tokio::select! {
+            started = running.set_up(entrance, setup) => Some(started),
+            () = ending.time_is_up() => None,
+        };
+        let mut reason = StopReason::Exit;
+        if matches!(started, Some(Ok(()))) && !ending.was_asked() {
+            let version = &running.host.info.build.version;
+            tracing::info!(version, address = %running.host.address, "started");
+            show(&running.host.url(), "is running at");
+            reason = tokio::select! {
+                reason = running.stop_requested() => reason,
+                () = ending.asked() => StopReason::Exit,
+            };
+        }
         tracing::info!(?reason, "stopping");
+        ending.stop_tasks().await;
         let host = running.host().clone();
-        running.shutdown(SHUTDOWN_TIME).await;
-        Ok((reason == StopReason::Restart).then_some(host))
+        let stuck = running.shutdown(Duration::ZERO).await;
+        let is_clean = started.is_some() && stuck.is_empty();
+        match started {
+            Some(Err(error)) if ending.was_asked() => {
+                // Probably because its tasks had ended.
+                tracing::warn!(%error, "the start was interrupted");
+            }
+            Some(Err(error)) => return Err(HostError::Setup(error)),
+            Some(Ok(())) => {}
+            None => tracing::warn!("the start did not end in time"),
+        }
+        Ok(Ended {
+            restart: (reason == StopReason::Restart).then_some(host),
+            is_clean,
+        })
     });
     // A calculation that ignores its cancellation must not keep the process alive.
     runtime.shutdown_background();
@@ -691,16 +768,9 @@ where
         {
             let url = format!("http://{}", from_this_computer(address));
             show(&url, "is already running at");
-            Ok(None)
+            Ok(Ended::AT_ONCE)
         }
         result => result,
-    }
-}
-
-async fn exit_signal() {
-    if let Err(error) = desktop::exit_signal().await {
-        tracing::warn!(%error, "cannot react to Ctrl+C");
-        std::future::pending::<()>().await;
     }
 }
 
@@ -757,11 +827,13 @@ mod tests {
             log_filter: LogFilter::default(),
             program: Arc::new(ThisProgram::new("SAMPLE_APP")),
             is_restart: false,
+            tasks: TaskGroup::new(),
         };
         let mut config = config();
         config.data_folders = vec!["example-data".to_owned()];
         let file = old.join(&state);
-        let running = RunningHost::start_in(process, config, async |host| {
+        let (running, entrance) = RunningHost::open(process, config).await.expect("open");
+        let setup = async |host: Host| {
             create_private_dir(file.parent().expect("folder"))?;
             fs::write(&file, "first")?;
             let stop = host.tasks.token();
@@ -770,9 +842,8 @@ mod tests {
                 fs::write(file, "last").expect("write");
             });
             Ok(Site::new())
-        })
-        .await
-        .expect("started");
+        };
+        running.set_up(entrance, setup).await.expect("started");
 
         let moved = running.host().move_data_dir(&new).expect("moved");
         assert_eq!(moved.data_dir, new);

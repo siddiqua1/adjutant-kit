@@ -31,6 +31,7 @@
 
 mod assets;
 mod desktop;
+mod ending;
 mod error;
 mod guard;
 mod host;

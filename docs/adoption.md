@@ -279,6 +279,7 @@ fn main() -> ExitCode {
 - **The event stream** of the application becomes `host.live.publish(topic, &value)`. The pages use [`live.js`](../examples/sample-companion/ui/live.js) in place of their own code, see [local-server.md](local-server.md).
 - **Settings** are described in `HostConfig::settings`. The kit stores them and offers them to the pages.
 - **Files for other programs**, such as a PAC script, go into `Site::public`. Everything below `/api/` is refused to other websites.
+- **The end** is the same whatever causes it. A task that has to clean up waits for `host.tasks.token()`, cleans up, and returns. It has `HostConfig::shutdown_time` for that, no matter how often somebody presses Ctrl+C, but at most four seconds after the window was closed. When Windows shuts down, it does not ask first, so repair at every start what the last run left behind. The documentation of `run` has the details.
 - **Steps 2 to 4** are now done by `run`. Move their settings into `HostConfig`, where the fields have similar names, and entries of the diagnostics archive into `Site::diagnostics`.
 - **Tests** start the whole application with `RunningHost::start`, with port 0 and a temporary folder. The [test of the sample](../examples/sample-companion/tests/app.rs) shows how.
 
