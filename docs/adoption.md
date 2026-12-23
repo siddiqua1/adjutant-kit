@@ -319,6 +319,7 @@ The documentation of [`adjkit-net`](../crates/adjkit-net/src/lib.rs) and [`adjki
 - One `CaptureBus` carries the exchanges of all sources to one consumer. Each says where it comes from, so the code that decodes them does not have to guess.
 - `CertStore::open_or_create` accepts an existing `ca.crt` and `ca.key` in PEM format, so nobody has to install a new certificate. Keep both files in a folder below `private_dir()`. If the application used to move them along with the data, bring them back first and delete the copies.
 - The kit does not understand saved proxy settings of other code. Keep the old code that restores them for one more release.
+- Call `SystemProxyGuard::recover` at every start, also when the system proxy is not wanted this time. `is_active` tells whether the traffic still arrives, or whether somebody else has changed the settings since.
 - `UserProxySettings::open` needs a function that tells Windows about the change. It has to call a system function in unsafe code, which the kit does not contain. Put it into a small crate of the application.
 - Tests must never touch the certificates of the computer they run on. `CertStore::ensure_trusted` takes a `RunCommand`, so tests can pass one that does nothing.
 
