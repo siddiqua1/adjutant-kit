@@ -29,7 +29,8 @@ missing_panics_doc = "allow"
 
 [workspace.dependencies]
 adjkit-core = { path = "crates/adjkit-core", version = "0.1.0" }
-adjkit-obs = { path = "crates/adjkit-obs", version = "0.1.0" }
+adjkit-obs = { path = "crates/adjkit-obs", version = "0.1.0", default-features = false }
+adjkit-sched = { path = "crates/adjkit-sched", version = "0.1.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -38,9 +39,10 @@ hex = "0.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 tracing-appender = "0.2"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
 tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
 tokio-util = "0.7"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 tempfile = "3"

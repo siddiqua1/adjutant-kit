@@ -5,19 +5,25 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Privacy-first logging, diagnostics bundling, and opt-out telemetry primitives for adjutant-kit"
+description = "Privacy-first logging, diagnostics bundles, activity feed, and opt-out telemetry for adjutant-kit"
 
 [features]
-default = ["telemetry-http"]
-telemetry-http = ["dep:reqwest", "dep:tokio"]
+default = ["hardware", "telemetry-http"]
+# Name of the processor and size of the memory in `HardwareSummary`.
+hardware = ["dep:sysinfo"]
+# Uploads telemetry in the background.
+telemetry-http = ["dep:adjkit-sched", "dep:reqwest", "dep:tokio", "dep:tokio-util"]
 
 [dependencies]
 adjkit-core.workspace = true
+adjkit-sched = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+sysinfo = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
@@ -25,6 +31,7 @@ zip.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread"] }
 
 [lints]
 workspace = true

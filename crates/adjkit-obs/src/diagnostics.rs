@@ -1,497 +1,573 @@
-//! Fail-closed diagnostics bundle assembly with in-memory ZIP output.
+//! One ZIP file with everything that helps to understand a problem, and nothing private.
+//!
+//! Entries are either added as they are, which is meant for content that is known to be clean,
+//! or redacted first. [`DiagnosticsBuilder::build`] checks all of them again. A single private
+//! value stops the whole archive, because a person is about to send it to someone else.
 
+use std::borrow::Cow;
 use std::fs::File;
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
+use adjkit_core::is_portable_name;
 use adjkit_core::redact::{PrivacyViolation, RedactionPolicy};
+use adjkit_core::time::{now_epoch_secs, parse_rfc3339_epoch_secs, utc_now_compact};
+use serde::{Deserialize, Serialize};
+use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
 
-/// A completed diagnostics archive ready for export.
+use crate::logging::log_files;
+
+/// Most log text in one archive. The newest lines win.
+const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+
+/// A finished archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagnosticsBundle {
-    /// Suggested archive filename.
+    /// Suggested file name, such as `sample-app-diagnostics-20261215-140405.zip`.
     pub filename: String,
-    /// Raw ZIP archive bytes.
+    /// Content of the ZIP file.
     pub bytes: Vec<u8>,
 }
 
-/// Errors produced while staging or building a diagnostics bundle.
+/// Why there is no archive.
 #[derive(Debug, thiserror::Error)]
 pub enum DiagnosticsError {
-    /// An entry violated the active redaction policy.
+    /// An entry contains something private.
     #[error("privacy violation: {0}")]
     PrivacyViolation(#[from] PrivacyViolation),
-    /// The bundle could not be assembled from the provided entries.
-    #[error("diagnostics build failed: {0}")]
-    Build(String),
+    /// The name is not a relative path that works on every system.
+    #[error("`{0}` is not a valid name for a diagnostics entry")]
+    InvalidName(String),
+    /// The name is already taken. Upper and lower case count as the same, as on Windows.
+    #[error("there are two diagnostics entries called `{0}`")]
+    DuplicateName(String),
+    /// An entry cannot be written as JSON.
+    #[error("cannot write a diagnostics entry as JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    /// The archive cannot be created.
+    #[error("cannot create the diagnostics archive: {0}")]
+    Archive(#[from] zip::result::ZipError),
 }
 
-impl From<zip::result::ZipError> for DiagnosticsError {
-    fn from(err: zip::result::ZipError) -> Self {
-        Self::Build(err.to_string())
-    }
-}
-
-impl From<serde_json::Error> for DiagnosticsError {
-    fn from(err: serde_json::Error) -> Self {
-        Self::Build(err.to_string())
-    }
-}
-
-/// Collects diagnostics entries and builds a privacy-scanned ZIP archive.
+/// Collects the entries of a diagnostics archive.
 #[derive(Debug, Clone)]
 pub struct DiagnosticsBuilder {
     filename: String,
-    entries: Vec<(String, Vec<u8>)>,
+    policy: Arc<RedactionPolicy>,
+    entries: Vec<Entry>,
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    name: String,
+    bytes: Vec<u8>,
+    /// Logs may keep the names of private fields, as long as the values are gone.
+    is_log: bool,
 }
 
 impl DiagnosticsBuilder {
-    /// Creates an empty builder that will produce the given archive filename.
+    /// Starts an archive that is named after the application and the current time.
     #[must_use]
-    pub fn new(filename: impl Into<String>) -> Self {
+    pub fn new(app_id: &str, policy: Arc<RedactionPolicy>) -> Self {
         Self {
-            filename: filename.into(),
+            filename: format!("{app_id}-diagnostics-{}.zip", utc_now_compact()),
+            policy,
             entries: Vec::new(),
         }
     }
 
-    /// Adds raw bytes under a safe relative archive path.
+    /// Adds content that is known to be clean.
     ///
     /// # Errors
     ///
-    /// Returns [`DiagnosticsError::Build`] when the entry name is empty,
-    /// unsafe, or duplicates an existing entry.
+    /// Returns an error if the name is not a simple relative path or already taken.
     pub fn add_bytes(
         &mut self,
         name: impl Into<String>,
         bytes: impl Into<Vec<u8>>,
     ) -> Result<&mut Self, DiagnosticsError> {
-        let name = name.into();
-        validate_entry_name(&name)?;
-        if self.entries.iter().any(|(existing, _)| existing == &name) {
-            return Err(DiagnosticsError::Build(format!(
-                "duplicate diagnostics entry `{name}`"
-            )));
-        }
-        self.entries.push((name, bytes.into()));
-        Ok(self)
+        self.add(name.into(), bytes.into(), false)
     }
 
-    /// Adds UTF-8 text under a safe relative archive path.
+    /// Adds text that is known to be clean, such as a description of the archive.
     ///
     /// # Errors
     ///
-    /// Returns [`DiagnosticsError::Build`] when the entry name is empty,
-    /// unsafe, or duplicates an existing entry.
+    /// Same as [`Self::add_bytes`].
     pub fn add_text(
         &mut self,
         name: impl Into<String>,
-        text: impl AsRef<str>,
+        text: impl Into<String>,
     ) -> Result<&mut Self, DiagnosticsError> {
-        self.add_bytes(name, text.as_ref().as_bytes().to_vec())
+        self.add_bytes(name, text.into())
     }
 
-    /// Serializes a value as pretty JSON and adds it under a safe archive path.
+    /// Adds a value that is known to be clean as readable JSON.
     ///
     /// # Errors
     ///
-    /// Returns [`DiagnosticsError::Build`] when serialization fails, the entry
-    /// name is empty, unsafe, or duplicates an existing entry.
-    pub fn add_json<T: serde::Serialize + ?Sized>(
+    /// Same as [`Self::add_bytes`]. The value must also be serializable.
+    pub fn add_json<T: Serialize + ?Sized>(
         &mut self,
         name: impl Into<String>,
         value: &T,
     ) -> Result<&mut Self, DiagnosticsError> {
-        let bytes = serde_json::to_vec_pretty(value)?;
-        self.add_bytes(name, bytes)
+        self.add_bytes(name, serde_json::to_vec_pretty(value)?)
     }
 
-    /// Collects recent log files from `log_dir`, redacts their tails, and adds
-    /// them under `logs/<filename>`.
-    ///
-    /// Files must be named `<prefix>.*`. The newest files by modification time
-    /// (then descending filename) are selected, up to `max_files`. Each file's
-    /// tail is limited to `max_bytes_per_file` bytes before redaction.
+    /// Adds text after everything private was removed from it.
     ///
     /// # Errors
     ///
-    /// Returns an error if the directory cannot be read, an entry name is
-    /// rejected, or a redacted entry cannot be staged.
-    pub fn add_redacted_recent_logs(
+    /// Same as [`Self::add_bytes`].
+    pub fn add_redacted_text(
+        &mut self,
+        name: impl Into<String>,
+        text: &str,
+    ) -> Result<&mut Self, DiagnosticsError> {
+        // Text in UTF-16 has a zero between all letters, which would hide every name.
+        let redacted = self.policy.redact_log(&text.replace('\0', ""));
+        self.add(name.into(), redacted.into_bytes(), true)
+    }
+
+    /// Adds a value as readable JSON after everything private was removed from it.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::add_json`].
+    pub fn add_redacted_json<T: Serialize + ?Sized>(
+        &mut self,
+        name: impl Into<String>,
+        value: &T,
+    ) -> Result<&mut Self, DiagnosticsError> {
+        let mut value = serde_json::to_value(value)?;
+        self.policy.redact_json_value(&mut value);
+        self.add_json(name, &value)
+    }
+
+    /// Adds what [`init_logging`](crate::init_logging) wrote during the last `max_age`, as
+    /// `logs/<file name>`.
+    ///
+    /// The files were redacted when they were written. This happens again here, because the
+    /// policy may know more secrets by now. A file that cannot be read is left out.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::add_bytes`].
+    pub fn add_recent_logs(
         &mut self,
         log_dir: &Path,
         prefix: &str,
-        max_files: usize,
-        max_bytes_per_file: usize,
-        policy: &RedactionPolicy,
-    ) -> Result<usize, DiagnosticsError> {
-        if !log_dir.is_dir() {
-            return Ok(0);
+        max_age: Duration,
+    ) -> Result<&mut Self, DiagnosticsError> {
+        let max_age = i64::try_from(max_age.as_secs()).unwrap_or(i64::MAX);
+        let now = i64::try_from(now_epoch_secs()).unwrap_or(i64::MAX);
+        let oldest = now.saturating_sub(max_age);
+        for (name, text) in recent_logs(log_dir, prefix, oldest, MAX_LOG_BYTES) {
+            self.add_redacted_text(format!("logs/{name}"), &text)?;
         }
-
-        let match_prefix = format!("{prefix}.");
-        let mut candidates: Vec<(SystemTime, String, PathBuf)> = Vec::new();
-        let read_dir =
-            std::fs::read_dir(log_dir).map_err(|err| DiagnosticsError::Build(err.to_string()))?;
-        for entry in read_dir {
-            let entry = entry.map_err(|err| DiagnosticsError::Build(err.to_string()))?;
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
-                continue;
-            };
-            if !name.starts_with(&match_prefix) {
-                continue;
-            }
-            let metadata = entry
-                .metadata()
-                .map_err(|err| DiagnosticsError::Build(err.to_string()))?;
-            if !metadata.is_file() {
-                continue;
-            }
-            let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            candidates.push((modified, name.to_owned(), entry.path()));
-        }
-
-        candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
-
-        let mut added = 0_usize;
-        for (_, name, path) in candidates.into_iter().take(max_files) {
-            let tail = read_tail(&path, max_bytes_per_file)?;
-            let tail_text = String::from_utf8_lossy(&tail);
-            let redacted = policy.redact_text(&tail_text);
-            self.add_bytes(format!("logs/{name}"), redacted.into_bytes())?;
-            added += 1;
-        }
-        Ok(added)
+        Ok(self)
     }
 
-    /// Scans every entry against the policy and assembles a deflate-compressed
-    /// ZIP archive entirely in memory.
+    fn add(
+        &mut self,
+        name: String,
+        bytes: Vec<u8>,
+        is_log: bool,
+    ) -> Result<&mut Self, DiagnosticsError> {
+        if !is_portable_path(&name) {
+            return Err(DiagnosticsError::InvalidName(name));
+        }
+        let is_same = |entry: &Entry| entry.name.to_lowercase() == name.to_lowercase();
+        if self.entries.iter().any(is_same) {
+            return Err(DiagnosticsError::DuplicateName(name));
+        }
+        self.entries.push(Entry {
+            name,
+            bytes,
+            is_log,
+        });
+        Ok(self)
+    }
+
+    /// Checks every entry and creates the archive in memory.
     ///
     /// # Errors
     ///
-    /// Returns [`DiagnosticsError::PrivacyViolation`] if any entry contains
-    /// prohibited material. In that case no archive is produced.
-    pub fn build(&self, policy: &RedactionPolicy) -> Result<DiagnosticsBundle, DiagnosticsError> {
-        for (name, bytes) in &self.entries {
-            policy.scan_for_violations(name, bytes)?;
+    /// Returns [`DiagnosticsError::PrivacyViolation`] if any entry or its name contains something
+    /// private. There is no partial archive.
+    pub fn build(self) -> Result<DiagnosticsBundle, DiagnosticsError> {
+        for entry in &self.entries {
+            entry.check(&self.policy)?;
         }
-
-        let options = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .unix_permissions(0o644);
-        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-        for (name, bytes) in &self.entries {
-            writer.start_file(name.as_str(), options)?;
-            writer
-                .write_all(bytes)
-                .map_err(|err| DiagnosticsError::Build(err.to_string()))?;
+        let options = SimpleFileOptions::default().unix_permissions(0o644);
+        let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+        for entry in &self.entries {
+            archive.start_file(entry.name.as_str(), options)?;
+            archive
+                .write_all(&entry.bytes)
+                .map_err(zip::result::ZipError::from)?;
         }
-        let cursor = writer.finish()?;
-
         Ok(DiagnosticsBundle {
-            filename: self.filename.clone(),
-            bytes: cursor.into_inner(),
+            filename: self.filename,
+            bytes: archive.finish()?.into_inner(),
         })
     }
 }
 
-fn validate_entry_name(name: &str) -> Result<(), DiagnosticsError> {
-    if name.is_empty() {
-        return Err(DiagnosticsError::Build(
-            "diagnostics entry name must not be empty".to_owned(),
-        ));
-    }
-    if name.starts_with('/') || name.contains('\\') || name.contains('\0') {
-        return Err(DiagnosticsError::Build(format!(
-            "unsafe diagnostics entry path `{name}`"
-        )));
-    }
-    for segment in name.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(DiagnosticsError::Build(format!(
-                "unsafe diagnostics entry path `{name}`"
-            )));
+impl Entry {
+    fn check(&self, policy: &RedactionPolicy) -> Result<(), PrivacyViolation> {
+        // The errors below contain the name, so it is the first thing to check.
+        policy.scan_for_violations("name of an entry", self.name.as_bytes())?;
+        let scan = |bytes: &[u8]| {
+            if self.is_log {
+                policy.scan_log_for_violations(&self.name, bytes)
+            } else {
+                policy.scan_for_violations(&self.name, bytes)
+            }
+        };
+        scan(&self.bytes)?;
+        if self.bytes.contains(&0) {
+            // This could be text in UTF-16, which has a zero between all letters.
+            let mut letters = self.bytes.clone();
+            letters.retain(|&byte| byte != 0);
+            scan(&letters)?;
         }
+        Ok(())
     }
-    Ok(())
 }
 
-fn read_tail(path: &Path, max_bytes: usize) -> Result<Vec<u8>, DiagnosticsError> {
-    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    let mut file = File::open(path).map_err(|err| DiagnosticsError::Build(err.to_string()))?;
-    let length = file
-        .metadata()
-        .map_err(|err| DiagnosticsError::Build(err.to_string()))?
-        .len();
-    let start = length.saturating_sub(max_bytes_u64);
-    file.seek(SeekFrom::Start(start))
-        .map_err(|err| DiagnosticsError::Build(err.to_string()))?;
-    let mut tail = Vec::new();
-    file.take(max_bytes_u64)
-        .read_to_end(&mut tail)
-        .map_err(|err| DiagnosticsError::Build(err.to_string()))?;
-    Ok(tail)
+/// Says whether every common system can unpack a file with this name, inside of its folder.
+fn is_portable_path(name: &str) -> bool {
+    name.split('/').all(is_portable_name)
+}
+
+/// Reads up to `max_bytes` of the newest log lines, oldest file first.
+fn recent_logs(
+    log_dir: &Path,
+    prefix: &str,
+    oldest: i64,
+    mut max_bytes: u64,
+) -> Vec<(String, String)> {
+    let mut logs = Vec::new();
+    for log in log_files(log_dir, prefix).into_iter().rev() {
+        if max_bytes == 0 || log.ends_before(oldest) {
+            break;
+        }
+        match read_tail(&log.path, max_bytes) {
+            Ok(text) => {
+                max_bytes = max_bytes.saturating_sub(log.bytes);
+                let text = recent_lines(&text, oldest);
+                if !text.is_empty() {
+                    logs.push((log.name, text));
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, name = log.name, "cannot read a log for diagnostics");
+            }
+        }
+    }
+    logs.reverse();
+    logs
+}
+
+/// Reads complete lines from the end of a file.
+fn read_tail(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes).read_to_end(&mut bytes)?;
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if start > 0 {
+        // Half a line could show a secret whose name was cut off.
+        let first_line = text.find('\n').map_or(text.len(), |newline| newline + 1);
+        text.drain(..first_line);
+    }
+    Ok(text)
+}
+
+/// Keeps the lines from `oldest` on. A line without a time belongs to the line before it.
+fn recent_lines(text: &str, oldest: i64) -> String {
+    let mut is_recent = false;
+    text.split_inclusive('\n')
+        .filter(|line| {
+            if let Some(time) = line_time(line) {
+                is_recent = time >= oldest;
+            }
+            is_recent
+        })
+        .collect()
+}
+
+fn line_time(line: &str) -> Option<i64> {
+    #[derive(Deserialize)]
+    struct Line<'a> {
+        #[serde(borrow)]
+        timestamp: Cow<'a, str>,
+    }
+    let line: Line<'_> = serde_json::from_str(line).ok()?;
+    parse_rfc3339_epoch_secs(&line.timestamp)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use serde_json::json;
+    use zip::ZipArchive;
+
     use super::*;
 
-    #[test]
-    fn builds_valid_zip_with_decompressible_entries() {
-        let policy = RedactionPolicy::standard();
-        let payload = serde_json::json!({
-            "app_id": "sample-app",
-            "count": 3,
-            "items": ["alpha", "beta"],
-        });
-        let mut builder = DiagnosticsBuilder::new("bundle.zip");
-        builder
-            .add_text("notes/readme.txt", "diagnostics ready\n")
-            .expect("text entry accepted")
-            .add_json("reports/state.json", &payload)
-            .expect("json entry accepted")
-            .add_bytes("blobs/raw.bin", vec![0_u8, 1, 2, 255])
-            .expect("bytes entry accepted");
+    fn builder() -> DiagnosticsBuilder {
+        DiagnosticsBuilder::new("sample-app", Arc::new(RedactionPolicy::standard()))
+    }
 
-        let bundle = builder.build(&policy).expect("archive builds");
-        assert_eq!(bundle.filename, "bundle.zip");
-        assert!(bundle.bytes.starts_with(b"PK"));
-
-        let mut archive =
-            zip::ZipArchive::new(Cursor::new(bundle.bytes)).expect("archive opens cleanly");
-        assert_eq!(archive.len(), 3);
-
-        let mut readme = String::new();
-        archive
-            .by_name("notes/readme.txt")
-            .expect("readme entry exists")
-            .read_to_string(&mut readme)
-            .expect("readme decompresses");
-        assert_eq!(readme, "diagnostics ready\n");
-
-        let mut json_text = String::new();
-        archive
-            .by_name("reports/state.json")
-            .expect("json entry exists")
-            .read_to_string(&mut json_text)
-            .expect("json decompresses");
-        let expected_json = serde_json::to_string_pretty(&payload).expect("json serializes");
-        assert_eq!(json_text, expected_json);
-
-        let mut raw = Vec::new();
-        archive
-            .by_name("blobs/raw.bin")
-            .expect("binary entry exists")
-            .read_to_end(&mut raw)
-            .expect("binary decompresses");
-        assert_eq!(raw, vec![0_u8, 1, 2, 255]);
+    fn unpack(bundle: DiagnosticsBundle) -> Vec<(String, String)> {
+        let mut archive = ZipArchive::new(Cursor::new(bundle.bytes)).expect("valid archive");
+        (0..archive.len())
+            .map(|index| {
+                let mut file = archive.by_index(index).expect("entry");
+                let mut text = String::new();
+                file.read_to_string(&mut text).expect("text");
+                (file.name().expect("name").into_owned(), text)
+            })
+            .collect()
     }
 
     #[test]
-    fn rejects_unsafe_and_duplicate_entry_names() {
-        for bad_name in [
+    fn entries_end_up_in_the_archive() {
+        let mut builder = builder();
+        builder
+            .add_text("README.txt", "ready\n")
+            .and_then(|builder| builder.add_json("state/app.json", &json!({"count": 3})))
+            .and_then(|builder| builder.add_bytes("raw.bin", *b"\0\x01"))
+            .expect("valid entries");
+        let bundle = builder.build().expect("clean entries");
+        assert!(bundle.filename.starts_with("sample-app-diagnostics-2"));
+        assert_eq!(
+            Path::new(&bundle.filename).extension(),
+            Some("zip".as_ref())
+        );
+        assert_eq!(
+            unpack(bundle),
+            [
+                ("README.txt".to_owned(), "ready\n".to_owned()),
+                (
+                    "state/app.json".to_owned(),
+                    "{\n  \"count\": 3\n}".to_owned()
+                ),
+                ("raw.bin".to_owned(), "\0\u{1}".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn names_cannot_leave_the_folder_or_repeat() {
+        for name in [
             "",
-            "/absolute.txt",
-            "../escape.txt",
-            "nested/../../escape.txt",
-            "nested//double.txt",
-            "nested/./dot.txt",
-            r"nested\..\windows.txt",
+            "/a.txt",
+            "../a.txt",
+            "a/../b.txt",
+            "a//b.txt",
+            "a/./b.txt",
+            "a\\b.txt",
+            "C:a.txt",
+            "a\n.txt",
+            "a./b.txt",
+            "nul.txt",
         ] {
-            let mut builder = DiagnosticsBuilder::new("bundle.zip");
-            let err = builder
-                .add_text(bad_name, "value")
-                .expect_err("unsafe entry name must fail");
-            assert!(
-                matches!(err, DiagnosticsError::Build(_)),
-                "unexpected error for {bad_name:?}: {err:?}"
-            );
+            let error = builder().add_text(name, "x").map(|_| ()).expect_err(name);
+            assert!(matches!(error, DiagnosticsError::InvalidName(_)), "{error}");
         }
+        let mut builder = builder();
+        builder.add_text("a.txt", "x").expect("new name");
+        for name in ["a.txt", "A.TXT"] {
+            let error = builder.add_text(name, "y").map(|_| ());
+            assert!(matches!(error, Err(DiagnosticsError::DuplicateName(_))));
+        }
+    }
 
-        let mut builder = DiagnosticsBuilder::new("bundle.zip");
+    #[test]
+    fn one_private_value_stops_the_whole_archive() {
+        type Add = fn(&mut DiagnosticsBuilder) -> Result<&mut DiagnosticsBuilder, DiagnosticsError>;
+        let cases: [Add; 5] = [
+            |builder| builder.add_text("bad", "sent Authorization: Basic hunter2"),
+            |builder| builder.add_bytes("bad", *b"x Set-Cookie: sid=hunter2"),
+            |builder| builder.add_bytes("bad", utf16("token=hunter2")),
+            |builder| builder.add_json("bad", &json!({"list": [{"token": "hunter2"}]})),
+            // In a document, even the name of a private field shows that something is wrong.
+            |builder| builder.add_json("bad", &json!({"token": "[REDACTED]"})),
+        ];
+        for add in cases {
+            let mut builder = builder();
+            builder.add_text("good", "clean").expect("valid name");
+            add(&mut builder).expect("only checked at the end");
+            match builder.build() {
+                Err(DiagnosticsError::PrivacyViolation(violation)) => {
+                    assert_eq!(violation.entry, "bad");
+                    assert!(!violation.to_string().contains("hunter2"), "{violation}");
+                }
+                other => panic!("expected a privacy violation, got {other:?}"),
+            }
+        }
+    }
+
+    /// Writes text like many Windows programs do.
+    fn utf16(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn names_are_checked_as_well() {
+        let mut builder = builder();
+        let name = "logs/token=hunter2.txt";
+        builder.add_text(name, "clean").expect("valid name");
+        let error = builder.build().expect_err("a secret").to_string();
+        assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[test]
+    fn text_in_utf16_is_redacted_too() {
+        let output = utf16("user=ada token=hunter2 n=1");
+        let mut builder = builder();
         builder
-            .add_text("dup.txt", "one")
-            .expect("first entry accepted");
-        let duplicate = builder
-            .add_bytes("dup.txt", vec![2_u8])
-            .expect_err("duplicate entry must fail");
-        assert!(matches!(duplicate, DiagnosticsError::Build(_)));
+            .add_redacted_text("output.txt", &String::from_utf8_lossy(&output))
+            .expect("valid name");
+        assert_eq!(
+            unpack(builder.build().expect("everything private is gone")),
+            [(
+                "output.txt".to_owned(),
+                "user=ada token=[REDACTED] n=1".to_owned()
+            )]
+        );
     }
 
     #[test]
-    fn collects_newest_logs_redacts_tails_and_ignores_unrelated_files() {
-        let temp = tempfile::TempDir::new().expect("temp dir created");
-        let logs_dir = temp.path().join("logs");
-        std::fs::create_dir_all(&logs_dir).expect("logs dir created");
-
-        std::fs::write(logs_dir.join("sample.log.2026-01-01"), "old line\n")
-            .expect("old log written");
-        std::fs::write(
-            logs_dir.join("sample.log.2026-01-02"),
-            "Bearer token-two\n/home/acct-alpha/config.json\nSECOND_END",
-        )
-        .expect("second log written");
-
-        let head = "HEAD_MARKER_SHOULD_BE_TRUNCATED_".repeat(4);
-        let newest = format!("{head}Bearer token-three\n/home/acct-alpha/app/file\nTAIL_END");
-        std::fs::write(logs_dir.join("sample.log.2026-01-03"), newest).expect("newest log written");
-        std::fs::write(logs_dir.join("other.log.2026-01-04"), "unrelated other\n")
-            .expect("other log written");
-        std::fs::write(logs_dir.join("sample.log"), "missing dot suffix\n")
-            .expect("non-matching log written");
-        std::fs::create_dir(logs_dir.join("sample.log.2026-01-05"))
-            .expect("matching directory created");
-
-        let policy = RedactionPolicy::standard();
-        let mut builder = DiagnosticsBuilder::new("logs.zip");
-        let added = builder
-            .add_redacted_recent_logs(&logs_dir, "sample.log", 2, 64, &policy)
-            .expect("logs collected");
-        assert_eq!(added, 2);
-
-        let bundle = builder.build(&policy).expect("archive builds");
-        let mut archive =
-            zip::ZipArchive::new(Cursor::new(bundle.bytes)).expect("archive opens cleanly");
-        assert_eq!(archive.len(), 2);
-        assert!(archive.by_name("logs/sample.log.2026-01-01").is_err());
-        assert!(archive.by_name("logs/other.log.2026-01-04").is_err());
-        assert!(archive.by_name("logs/sample.log").is_err());
-        assert!(archive.by_name("logs/sample.log.2026-01-05").is_err());
-
-        let mut newest_text = String::new();
-        archive
-            .by_name("logs/sample.log.2026-01-03")
-            .expect("newest log entry exists")
-            .read_to_string(&mut newest_text)
-            .expect("newest log decompresses");
-        assert!(!newest_text.contains("HEAD_MARKER"));
-        assert!(newest_text.contains("TAIL_END"));
-        assert!(newest_text.contains("[REDACTED_BEARER]"));
-        assert!(newest_text.contains("<HOME>/app/file"));
-        assert!(!newest_text.contains("Bearer "));
-        assert!(!newest_text.contains("/home/acct-alpha"));
-
-        let mut second_text = String::new();
-        archive
-            .by_name("logs/sample.log.2026-01-02")
-            .expect("second log entry exists")
-            .read_to_string(&mut second_text)
-            .expect("second log decompresses");
-        assert!(second_text.contains("[REDACTED_BEARER]"));
-        assert!(second_text.contains("<HOME>/config.json"));
-        assert!(!second_text.contains("token-two"));
-        assert!(!second_text.contains("/home/acct-alpha"));
-    }
-
-    #[test]
-    fn missing_log_directory_returns_zero() {
-        let temp = tempfile::TempDir::new().expect("temp dir created");
-        let policy = RedactionPolicy::standard();
-        let mut builder = DiagnosticsBuilder::new("logs.zip");
-        let added = builder
-            .add_redacted_recent_logs(
-                &temp.path().join("does-not-exist"),
-                "sample.log",
-                3,
-                1024,
-                &policy,
-            )
-            .expect("missing dir is not an error");
-        assert_eq!(added, 0);
-    }
-
-    #[test]
-    fn build_fails_closed_on_raw_secret_substring() {
-        let policy = RedactionPolicy::standard();
-        let mut builder = DiagnosticsBuilder::new("bundle.zip");
+    fn redacted_entries_always_pass() {
+        let mut builder = builder();
         builder
-            .add_text(
-                "notes/raw.txt",
-                "request Authorization: Bearer secret-token-123",
-            )
-            .expect("raw entry staged");
+            .add_redacted_text("output.txt", "{\"token\":\"hunter2\"}\ntoken=hunter2 n=1")
+            .and_then(|builder| {
+                builder.add_redacted_json("state.json", &json!({"token": "hunter2", "n": 1}))
+            })
+            .expect("valid entries");
+        assert_eq!(
+            unpack(builder.build().expect("everything private is gone")),
+            [
+                (
+                    "output.txt".to_owned(),
+                    "{\"token\":\"[REDACTED]\"}\ntoken=[REDACTED] n=1".to_owned()
+                ),
+                ("state.json".to_owned(), "{\n  \"n\": 1\n}".to_owned()),
+            ]
+        );
+    }
 
-        let err = builder
-            .build(&policy)
-            .expect_err("raw secret must fail build");
-        match err {
-            DiagnosticsError::PrivacyViolation(violation) => {
-                assert_eq!(violation.entry, "notes/raw.txt");
-                assert!(!violation.reason.contains("secret-token-123"));
-            }
-            DiagnosticsError::Build(reason) => {
-                panic!("unexpected build error: {reason}")
-            }
+    /// Creates the log of 2026-12-14 and 2026-12-15, with one line every six hours.
+    fn write_logs(dir: &Path) {
+        for day in [14, 15] {
+            let text: String = [0, 6, 12, 18]
+                .map(|hour| {
+                    format!("{{\"timestamp\":\"2026-12-{day}T{hour:02}:00:00.5Z\",\"n\":{hour}}}\n")
+                })
+                .concat();
+            fs::write(dir.join(format!("sample.log.2026-12-{day}")), text).expect("write");
+        }
+        fs::write(dir.join("other.log.2026-12-15"), "other").expect("write");
+    }
+
+    fn hours(text: &str) -> Vec<u64> {
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|line| line["n"].as_u64())
+            .collect()
+    }
+
+    #[test]
+    fn logs_start_at_the_given_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_logs(dir.path());
+        let logs = |oldest: &str| {
+            let oldest = parse_rfc3339_epoch_secs(oldest).expect("valid time");
+            recent_logs(dir.path(), "sample.log", oldest, MAX_LOG_BYTES)
+                .into_iter()
+                .map(|(name, text)| (name, hours(&text)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            logs("2026-12-14T11:00:00Z"),
+            [
+                ("sample.log.2026-12-14".to_owned(), vec![12, 18]),
+                ("sample.log.2026-12-15".to_owned(), vec![0, 6, 12, 18]),
+            ]
+        );
+        assert_eq!(
+            logs("2026-12-15T07:00:00Z"),
+            [("sample.log.2026-12-15".to_owned(), vec![12, 18])]
+        );
+        assert_eq!(logs("2026-12-16T00:00:00Z"), []);
+    }
+
+    #[test]
+    fn long_logs_keep_their_newest_complete_lines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_logs(dir.path());
+        let line = "{\"timestamp\":\"2026-12-15T18:00:00.5Z\",\"n\":18}\n".len() as u64;
+        // The last file has four lines of about this length, so the cut is inside a line.
+        for (max_bytes, expected) in [
+            (0, vec![]),
+            (line / 2, vec![]),
+            (2 * line + 5, vec![vec![12, 18]]),
+            (6 * line, vec![vec![12, 18], vec![0, 6, 12, 18]]),
+        ] {
+            let logs: Vec<Vec<u64>> = recent_logs(dir.path(), "sample.log", 0, max_bytes)
+                .iter()
+                .map(|(_, text)| hours(text))
+                .collect();
+            assert_eq!(logs, expected, "{max_bytes} bytes");
         }
     }
 
     #[test]
-    fn build_fails_closed_on_sensitive_json_keys_across_policy_modes() {
-        let strict_policy = RedactionPolicy::standard();
-        let payload = serde_json::json!({"token": "[REDACTED]"});
-        let mut strict_builder = DiagnosticsBuilder::new("strict.zip");
-        strict_builder
-            .add_json("reports/state.json", &payload)
-            .expect("json entry staged");
-        let err = strict_builder
-            .build(&strict_policy)
-            .expect_err("strict json scan rejects sensitive key");
-        match err {
-            DiagnosticsError::PrivacyViolation(violation) => {
-                assert_eq!(violation.entry, "reports/state.json");
-                assert!(violation.reason.contains("sensitive JSON key"));
-            }
-            DiagnosticsError::Build(reason) => {
-                panic!("unexpected build error: {reason}")
-            }
-        }
+    fn lines_without_a_time_stay_with_the_line_before() {
+        let text = concat!(
+            "cut off\n",
+            "{\"timestamp\":\"1970-01-01T00:00:01Z\"}\nold\n",
+            "{\"timestamp\":\"1970-01-01T00:00:09Z\"}\nnew\n",
+            "{\"no\":\"time\"}\n",
+        );
+        assert_eq!(
+            recent_lines(text, 5),
+            "{\"timestamp\":\"1970-01-01T00:00:09Z\"}\nnew\n{\"no\":\"time\"}\n"
+        );
+    }
 
-        let relaxed_policy = RedactionPolicy::standard().with_strict_json_keys(false);
-        let mut redacted_builder = DiagnosticsBuilder::new("relaxed.zip");
-        redacted_builder
-            .add_json("reports/state.json", &payload)
-            .expect("redacted json entry staged");
-        redacted_builder
-            .build(&relaxed_policy)
-            .expect("relaxed policy allows redacted sensitive key");
-
-        let mut plain_builder = DiagnosticsBuilder::new("plain.zip");
-        plain_builder
-            .add_json("reports/plain.json", &serde_json::json!({"token": "plain"}))
-            .expect("plain json entry staged");
-        let plain_err = plain_builder
-            .build(&relaxed_policy)
-            .expect_err("non-strict scan still rejects unredacted sensitive key");
-        match plain_err {
-            DiagnosticsError::PrivacyViolation(violation) => {
-                assert_eq!(violation.entry, "reports/plain.json");
-                assert!(violation.reason.contains("sensitive JSON key"));
-            }
-            DiagnosticsError::Build(reason) => {
-                panic!("unexpected build error: {reason}")
-            }
-        }
-
-        let mut raw_builder = DiagnosticsBuilder::new("raw.zip");
-        raw_builder
-            .add_bytes("logs/raw.bin", b"x Set-Cookie: sid=secret".to_vec())
-            .expect("raw bytes staged");
-        let raw_err = raw_builder
-            .build(&relaxed_policy)
-            .expect_err("non-json scan rejects denied substring");
-        match raw_err {
-            DiagnosticsError::PrivacyViolation(violation) => {
-                assert_eq!(violation.entry, "logs/raw.bin");
-                assert!(!violation.reason.contains("sid=secret"));
-            }
-            DiagnosticsError::Build(reason) => {
-                panic!("unexpected build error: {reason}")
-            }
-        }
+    #[test]
+    fn logs_are_redacted_again_with_what_is_known_now() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = adjkit_core::time::utc_now_rfc3339();
+        let name = format!("sample.log.{}", adjkit_core::time::utc_today());
+        let line = format!("{{\"timestamp\":\"{now}\",\"message\":\"used key-5521\"}}\n");
+        fs::write(dir.path().join(&name), &line).expect("write");
+        let policy = RedactionPolicy::standard().with_extra_secret_literal("key-5521");
+        let mut builder = DiagnosticsBuilder::new("sample-app", Arc::new(policy));
+        builder
+            .add_recent_logs(dir.path(), "sample.log", Duration::from_hours(24))
+            .and_then(|builder| {
+                let missing = dir.path().join("missing");
+                builder.add_recent_logs(&missing, "sample.log", Duration::from_hours(24))
+            })
+            .expect("valid entries");
+        assert_eq!(
+            unpack(builder.build().expect("clean")),
+            [(
+                format!("logs/{name}"),
+                line.replace("key-5521", "[REDACTED]")
+            )]
+        );
     }
 }

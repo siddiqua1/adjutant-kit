@@ -14,7 +14,7 @@ obs = ["core", "dep:adjkit-obs"]
 
 [dependencies]
 adjkit-core = { workspace = true, optional = true }
-adjkit-obs = { workspace = true, optional = true }
+adjkit-obs = { workspace = true, optional = true, features = ["hardware", "telemetry-http"] }
 
 [lints]
 workspace = true
