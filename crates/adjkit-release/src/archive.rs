@@ -524,7 +524,7 @@ pub(crate) mod tests {
         assert_eq!(fs::read_dir(&unpacked).unwrap().count(), 1);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")] // On Windows and macOS, both names mean the same file.
     #[test]
     fn names_that_only_differ_in_case_are_not_packed() {
         let dir = tempfile::tempdir().expect("tempdir");
