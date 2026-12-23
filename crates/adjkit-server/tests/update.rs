@@ -162,10 +162,13 @@ async fn a_new_version_replaces_the_running_one() {
 
     post("update/install").await;
     wait_for(async || runs_version("2.0.0").await).await;
-    assert!(first.wait().expect("ended").success());
     assert_eq!(version(&installed).as_deref(), Some("2.0.0"));
 
     // The first check of the new version removes the old one, which is not running any more.
+    if cfg!(windows) {
+        // Elsewhere the new version continues in the same process.
+        assert!(first.wait().expect("ended").success());
+    }
     post("tasks/update-check/run").await;
     wait_for(async || (!backup.exists()).then_some(())).await;
     let is_current = |status: &Value| status["release"]["update_available"] == false;
@@ -174,4 +177,5 @@ async fn a_new_version_replaces_the_running_one() {
     post("exit").await;
     let is_listening = || TcpStream::connect_timeout(&address, CONNECT_TIME).is_ok();
     wait_for(async || (!is_listening()).then_some(())).await;
+    assert!(first.wait().expect("ended").success());
 }
