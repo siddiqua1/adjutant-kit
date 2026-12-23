@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sample Companion</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <h1>Sample Companion</h1>
+      <p id="connection" role="status">Connecting…</p>
+    </header>
+
+    <main>
+      <section id="update" aria-labelledby="update-title" hidden>
+        <h2 id="update-title"></h2>
+        <p id="update-notes"></p>
+        <button id="install">Install and restart</button>
+        <p id="update-problem" class="problem" role="alert"></p>
+      </section>
+
+      <section aria-labelledby="calculation-title">
+        <h2 id="calculation-title">Prime numbers</h2>
+        <p id="latest">Nothing was counted yet.</p>
+        <div id="running" hidden>
+          <progress id="progress" max="1" aria-labelledby="stage"></progress>
+          <p><strong id="stage"></strong> <span id="summary"></span></p>
+          <p id="best"></p>
+          <button id="stop">Stop and keep the result</button>
+          <button id="cancel" class="quiet">Cancel</button>
+        </div>
+        <form id="settings">
+          <label for="millions" id="millions-label"></label>
+          <input id="millions" type="number" required />
+          <button>Start counting</button>
+        </form>
+        <p id="problem" class="problem" role="alert"></p>
+      </section>
+
+      <section aria-labelledby="activity-title">
+        <h2 id="activity-title">What happened</h2>
+        <ol id="activity"></ol>
+      </section>
+
+      <section aria-labelledby="tasks-title">
+        <h2 id="tasks-title">Regular work</h2>
+        <ul id="tasks"></ul>
+      </section>
+
+      <section aria-labelledby="help-title">
+        <h2 id="help-title">Help and privacy</h2>
+        <label><input id="telemetry" type="checkbox" /> Send anonymous usage statistics</label>
+        <p id="telemetry-note" class="note"></p>
+        <p>
+          <a href="/api/system/diagnostics">Download diagnostics</a> to find out what went wrong.
+          Private data is removed.
+        </p>
+        <button id="restart" class="quiet">Restart the application</button>
+      </section>
+    </main>
+
+    <footer id="version"></footer>
+  </body>
+</html>

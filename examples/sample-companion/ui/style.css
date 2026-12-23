@@ -1,0 +1,143 @@
+:root {
+  color-scheme: light dark;
+  --surface: light-dark(#fff, #1d2127);
+  --background: light-dark(#f3f4f6, #14171b);
+  --text: light-dark(#1c2025, #e6e8eb);
+  --muted: light-dark(#5b6470, #a0a8b3);
+  --line: light-dark(#d9dde3, #333941);
+  --accent: light-dark(#1d5fbf, #7db1ff);
+  --on-accent: light-dark(#fff, #10151c);
+  --ok: light-dark(#1b7a3d, #6fd08c);
+  --problem: light-dark(#b3261e, #ff9b91);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+body {
+  margin: 0 auto;
+  max-width: 60rem;
+  padding: 1.5rem 1rem;
+  background: var(--background);
+  color: var(--text);
+  font: 1rem/1.5 system-ui, sans-serif;
+}
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 1rem;
+}
+
+h1 {
+  margin: 0;
+  font-size: 1.5rem;
+}
+
+h2 {
+  margin: 0 0 0.5rem;
+  font-size: 1.1rem;
+}
+
+main {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+  gap: 1rem;
+}
+
+section {
+  padding: 1rem 1.25rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--surface);
+}
+
+#latest {
+  font-size: 1.2rem;
+}
+
+progress {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+input[type="number"] {
+  width: 6rem;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid var(--muted);
+  border-radius: 0.35rem;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+}
+
+button {
+  padding: 0.35rem 0.9rem;
+  border: 1px solid var(--accent);
+  border-radius: 0.35rem;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+button.quiet,
+li button {
+  background: transparent;
+  color: var(--accent);
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+a {
+  color: var(--accent);
+}
+
+ol,
+ul {
+  margin: 0;
+  padding: 0;
+  max-height: 16rem;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.note,
+footer {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.ok {
+  color: var(--ok);
+}
+
+.problem,
+.error {
+  color: var(--problem);
+}
+
+.warn {
+  font-weight: 600;
+}
+
+footer {
+  margin-top: 1rem;
+}

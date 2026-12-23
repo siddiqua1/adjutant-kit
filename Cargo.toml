@@ -11,6 +11,7 @@ members = [
     "crates/adjkit-sched",
     "crates/adjkit-server",
     "crates/adjutant-kit",
+    "examples/sample-companion",
 ]
 resolver = "3"
 
@@ -35,10 +36,13 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 
 [workspace.dependencies]
+adjkit-build = { path = "crates/adjkit-build", version = "0.1.0" }
+adjkit-compute = { path = "crates/adjkit-compute", version = "0.1.0", default-features = false }
 adjkit-core = { path = "crates/adjkit-core", version = "0.1.0" }
 adjkit-obs = { path = "crates/adjkit-obs", version = "0.1.0", default-features = false }
 adjkit-release = { path = "crates/adjkit-release", version = "0.1.0", default-features = false }
 adjkit-sched = { path = "crates/adjkit-sched", version = "0.1.0", default-features = false }
+adjkit-server = { path = "crates/adjkit-server", version = "0.1.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

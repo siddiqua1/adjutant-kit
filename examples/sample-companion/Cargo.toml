@@ -1,0 +1,32 @@
+[package]
+name = "sample-companion"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Small companion application that shows how the parts of the kit fit together"
+
+[dependencies]
+adjkit-compute.workspace = true
+adjkit-core.workspace = true
+adjkit-obs.workspace = true
+adjkit-sched.workspace = true
+adjkit-server = { workspace = true, features = ["cli", "hardware", "telemetry-http", "updates"] }
+axum.workspace = true
+clap.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+adjkit-build.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true
