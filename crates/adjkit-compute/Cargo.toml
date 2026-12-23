@@ -1,0 +1,18 @@
+[package]
+name = "adjkit-compute"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shares the processor and graphics cards between the calculations of an application"
+
+[dependencies]
+rayon.workspace = true
+sysinfo.workspace = true
+thiserror.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
