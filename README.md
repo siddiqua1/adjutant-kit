@@ -1,44 +1,62 @@
 # adjutant-kit
 
-A modular, MIT-licensed Rust toolkit for building local and remote companion app backends, capture/proxy pipelines, privacy-first observability, CPU/GPU compute scheduling and offload, and autonomous control planes.
+Shared Rust building blocks for companion applications: programs that run on a person's own computer, show their interface in the browser, watch the traffic of another application, and run long calculations. An application brings its subject. The kit brings everything that such applications have in common. It is available under the [MIT License](LICENSE).
 
-## Crate Map
+## What is in it
 
-| Crate | Status | Responsibility |
-| --- | --- | --- |
-| `adjkit-core` | Wave 1 (Implemented) | Identity types, build provenance, scoped `SettingDescriptor` registry, cross-platform `data_dir` bootstrap & atomic I/O, `AccountStore`, and privacy redaction |
-| `adjkit-obs` | Wave 1 (Implemented) | Redacting `tracing` logging pipeline with daily JSON rotation & retention sweep, fail-closed diagnostics zip builder, and opt-out telemetry spooler/uploader |
-| `adjkit-net` | Wave 2 (Planned) | `SourceIdentity`-tagged exchange bus, MITM capture proxy, CA store, PAC registry, OS proxy guard, ADB/emulator attach watchers, JSONL recorder |
-| `adjkit-server` | Wave 3 (Planned) | Local `axum` HTTP/SSE host, plugin router composition, same-origin guard, embedded SPA assets, split-version Ed25519 self-updater |
-| `adjkit-remote` | Wave 3 (Planned) | Hosted multi-app server for downloads, signed manifests/data packs, rate-limited telemetry ingest, and token/quota-gated compute RPC |
-| `adjkit-compute` | Wave 4 (Planned) | Process-wide `ComputeCoordinator` (shared CPU + leased GPU) and local/remote `ComputeExecutor` RPC with unified `JobEvent` streaming |
-| `adjkit-control` | Wave 4 (Planned) | Generic autonomous control-plane primitives (instances, lanes, commands/runs, source fencing, evidence bundles) |
-| `adjutant-kit` | Wave 1 (Implemented) | Feature-gated umbrella facade re-exporting enabled `adjkit-*` crates |
+| Crate | What it does |
+| --- | --- |
+| `adjkit-core` | Names, version information, data folder, settings, accounts, and removal of private data |
+| `adjkit-obs` | Logs, diagnostics for bug reports, activity list, and telemetry that people can turn off |
+| `adjkit-sched` | Regular tasks, jobs with progress and a queue, and an orderly end for all of them |
+| `adjkit-compute` | Shares the processor and graphics cards between calculations |
+| `adjkit-server` | Runs the whole application: web server, live updates of open pages, common routes, and restarts |
+| `adjkit-net` | Intercepting proxy with its certificate authority, PAC script, system proxy, and recordings |
+| `adjkit-android` | Finds devices and emulators, and connects them to the proxy |
+| `adjkit-release` | Signed releases, data packs, and the updater |
+| `adjkit-remote` | Server for releases and telemetry of several applications |
+| `adjkit-build` | Build script helper for version information and the files of the user interface |
+| `adjutant-kit` | All of the above behind one dependency, with a feature for each part |
 
-See [docs/architecture.md](docs/architecture.md) for the complete architecture specification and rollout roadmap.
+Calculations on a remote server and the control of autonomous workflows (`adjkit-control`) are planned, but do not exist yet.
 
-## Consuming Downstream (Mainline + Local Checkout Override)
+## Try it
 
-Downstream workspaces should depend on `main` via Git so isolated release builds, clean CI clones, and Docker containers work without sibling directory assumptions:
+```bash
+cargo run -p sample-companion
+```
+
+This starts the [sample application](examples/sample-companion). It counts prime numbers, which stands for any long calculation, and shows live progress, settings, regular tasks, the activity list, diagnostics, updates, and restarts in less than 300 lines of Rust.
+
+## Documentation
+
+- [Moving an application to the kit](docs/adoption.md), one step at a time
+- [Local server](docs/local-server.md): the addresses that every application offers to its pages
+- [Remote server](docs/remote-server.md): how to run it and publish releases
+- [Architecture](docs/architecture.md): how the parts fit together, and why
+- `cargo doc --workspace --all-features --no-deps --open` for everything else
+
+## Use it in another repository
+
+Depend on the `main` branch, so that builds work on every computer:
 
 ```toml
-[dependencies]
+[workspace.dependencies]
 adjkit-core = { git = "https://github.com/siddiqua1/adjutant-kit.git", branch = "main" }
 adjkit-obs = { git = "https://github.com/siddiqua1/adjutant-kit.git", branch = "main" }
 ```
 
-When iterating across local checkouts on your workstation, add a gitignored `.cargo/config.toml` (or `.cargo/config.local.toml`) patch in the downstream repo so Cargo compiles directly against your local working tree:
+To work on both repositories at once, tell Cargo to use your local copy of the kit. Put this into `.cargo/config.toml` of the other repository, and keep that file out of Git. List every crate of the kit that you use:
 
 ```toml
 [patch."https://github.com/siddiqua1/adjutant-kit.git"]
 adjkit-core = { path = "../adjutant-kit/crates/adjkit-core" }
 adjkit-obs = { path = "../adjutant-kit/crates/adjkit-obs" }
-adjutant-kit = { path = "../adjutant-kit/crates/adjutant-kit" }
 ```
 
-## Verification
+## Work on the kit
 
-Run the full local check gate before committing:
+[AGENTS.md](AGENTS.md) has the rules of this repository. The most important one: nothing in here may refer to a particular application. Run all checks before every commit:
 
 ```bash
 ./scripts/check.sh

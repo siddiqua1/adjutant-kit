@@ -184,8 +184,21 @@ dependencies = [
 name = "adjutant-kit"
 version = "0.1.0"
 dependencies = [
+ "adjkit-android",
+ "adjkit-build",
+ "adjkit-compute",
  "adjkit-core",
+ "adjkit-net",
  "adjkit-obs",
+ "adjkit-release",
+ "adjkit-remote",
+ "adjkit-sched",
+ "adjkit-server",
+ "adjutant-kit",
+ "axum",
+ "clap",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

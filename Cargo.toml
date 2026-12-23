@@ -36,11 +36,14 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 
 [workspace.dependencies]
+adjkit-android = { path = "crates/adjkit-android", version = "0.1.0", default-features = false }
 adjkit-build = { path = "crates/adjkit-build", version = "0.1.0" }
 adjkit-compute = { path = "crates/adjkit-compute", version = "0.1.0", default-features = false }
 adjkit-core = { path = "crates/adjkit-core", version = "0.1.0" }
+adjkit-net = { path = "crates/adjkit-net", version = "0.1.0", default-features = false }
 adjkit-obs = { path = "crates/adjkit-obs", version = "0.1.0", default-features = false }
 adjkit-release = { path = "crates/adjkit-release", version = "0.1.0", default-features = false }
+adjkit-remote = { path = "crates/adjkit-remote", version = "0.1.0", default-features = false }
 adjkit-sched = { path = "crates/adjkit-sched", version = "0.1.0", default-features = false }
 adjkit-server = { path = "crates/adjkit-server", version = "0.1.0", default-features = false }
 serde = { version = "1", features = ["derive"] }

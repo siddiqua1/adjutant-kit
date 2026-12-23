@@ -9,12 +9,39 @@ description = "Feature-gated umbrella crate for adjutant-kit"
 
 [features]
 default = ["core", "obs"]
+# Everything. This is meant for trying things out; applications list what they use.
+full = ["android", "compute", "proxy", "release", "remote", "sched", "server"]
+android = ["core", "dep:adjkit-android"]
+compute = ["core", "dep:adjkit-compute"]
 core = ["dep:adjkit-core"]
+net = ["core", "dep:adjkit-net"]
 obs = ["core", "dep:adjkit-obs"]
+# The intercepting proxy, and access to the proxy settings of the system.
+proxy = ["net", "adjkit-net/proxy", "adjkit-net/system-proxy"]
+release = ["core", "dep:adjkit-release"]
+remote = ["release", "dep:adjkit-remote"]
+sched = ["core", "dep:adjkit-sched"]
+server = ["obs", "release", "sched", "dep:adjkit-server"]
 
 [dependencies]
+adjkit-android = { workspace = true, optional = true }
+adjkit-compute = { workspace = true, optional = true }
 adjkit-core = { workspace = true, optional = true }
+adjkit-net = { workspace = true, optional = true }
 adjkit-obs = { workspace = true, optional = true, features = ["hardware", "telemetry-http"] }
+adjkit-release = { workspace = true, optional = true, features = ["client"] }
+adjkit-remote = { workspace = true, optional = true }
+adjkit-sched = { workspace = true, optional = true }
+adjkit-server = { workspace = true, optional = true, features = ["cli", "hardware", "telemetry-http", "updates"] }
+
+# For the code in `docs/adoption.md`, which is part of the tests.
+[dev-dependencies]
+adjkit-build.workspace = true
+adjutant-kit = { path = ".", features = ["full"] }
+axum.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
