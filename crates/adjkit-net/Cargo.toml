@@ -1,0 +1,68 @@
+[package]
+name = "adjkit-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Capture bus, intercepting proxy, certificates, and system proxy guard for adjutant-kit"
+
+[features]
+default = []
+# The intercepting proxy and its certificate authority.
+proxy = [
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-rustls",
+    "dep:hyper-util",
+    "dep:rcgen",
+    "dep:ring",
+    "dep:tokio-rustls",
+    "dep:tokio-util",
+    "dep:tower-service",
+    "dep:webpki-roots",
+    "dep:x509-parser",
+    "tokio/io-util",
+    "tokio/net",
+]
+# Lets the system proxy guard change the Windows settings.
+system-proxy = ["dep:windows-registry"]
+
+[dependencies]
+adjkit-core.workspace = true
+flate2.workspace = true
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true, features = ["http1", "http2", "server"] }
+hyper-rustls = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true, features = ["client-legacy", "http1", "http2", "server-auto", "tokio"] }
+rcgen = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true, features = ["rt"] }
+tower-service = { workspace = true, optional = true }
+tracing.workspace = true
+webpki-roots = { workspace = true, optional = true }
+x509-parser = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Turns on all features for the tests, so that a plain `cargo test` covers them.
+adjkit-net = { path = ".", features = ["proxy", "system-proxy"] }
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util = { workspace = true, features = ["server-auto", "tokio"] }
+rcgen.workspace = true
+reqwest = { workspace = true, features = ["http2"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread"] }
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+
+[lints]
+workspace = true
