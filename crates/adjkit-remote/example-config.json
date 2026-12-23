@@ -1,0 +1,27 @@
+{
+  "listen": "0.0.0.0:8080",
+  "data_dir": "/data",
+  "trusted_proxies": 1,
+  "apps": {
+    "sample-app": {
+      "signing_key": { "file": "/run/secrets/sample-app-signing-key" },
+      "admin_token": { "env": "SAMPLE_APP_ADMIN_TOKEN" },
+      "telemetry": {
+        "events": {
+          "app_started": {},
+          "search_finished": {
+            "elapsed_ms": "integer",
+            "mode": { "one_of": ["fast", "exact"] },
+            "option_ids": { "list": { "of": "integer", "max_items": 50 } }
+          }
+        },
+        "requests_per_minute": 30,
+        "max_body_bytes": 1048576,
+        "max_events_per_request": 100,
+        "max_total_bytes": 536870912,
+        "keep_days": 365
+      }
+    },
+    "other-app": {}
+  }
+}

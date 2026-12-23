@@ -3,3 +3,8 @@
 .DS_Store
 .env
 .cargo/config.local.toml
+
+# Private files of your own server, see docs/remote-server.md
+*.key
+/admin-header
+/config.json

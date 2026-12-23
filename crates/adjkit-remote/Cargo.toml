@@ -1,0 +1,49 @@
+[package]
+name = "adjkit-remote"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hosted multi-application release and telemetry server for adjutant-kit"
+
+[features]
+default = ["binary"]
+# The program `adjkit-remote`, which runs the server without any code.
+binary = ["dep:clap", "dep:tracing-subscriber", "tokio/rt-multi-thread", "tokio/signal"]
+
+[[bin]]
+name = "adjkit-remote"
+path = "src/main.rs"
+required-features = ["binary"]
+
+[[test]]
+name = "program"
+required-features = ["binary"]
+
+[dependencies]
+adjkit-core.workspace = true
+adjkit-obs.workspace = true
+adjkit-release.workspace = true
+axum.workspace = true
+clap = { workspace = true, optional = true }
+futures-util.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net"] }
+tokio-util = { workspace = true, features = ["io"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+
+[dev-dependencies]
+adjkit-obs = { workspace = true, features = ["telemetry-http"] }
+adjkit-release = { workspace = true, features = ["client"] }
+reqwest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+tower.workspace = true
+
+[lints]
+workspace = true

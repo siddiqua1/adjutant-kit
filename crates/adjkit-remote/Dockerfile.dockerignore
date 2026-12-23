@@ -1,0 +1,8 @@
+# Only what cargo needs, so that no key or data folder ends up in an image.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!examples
+**/target
+**/node_modules
