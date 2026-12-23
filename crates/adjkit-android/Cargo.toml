@@ -1,0 +1,33 @@
+[package]
+name = "adjkit-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ADB discovery, attach watchers, and per-device proxy setup for adjutant-kit"
+
+[features]
+default = []
+# Simulated devices for tests of code that uses this crate.
+test-util = []
+
+[dependencies]
+adjkit-core.workspace = true
+base64.workspace = true
+hex.workspace = true
+md-5.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "process"] }
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
