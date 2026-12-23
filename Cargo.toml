@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/adjkit-build",
     "crates/adjkit-compute",
     "crates/adjkit-core",
     "crates/adjkit-obs",
