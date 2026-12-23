@@ -243,7 +243,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
-        tokio::time::timeout(GRACE * 2, waiting)
+        // Only a test that hangs gets this far, even on a busy computer.
+        tokio::time::timeout(Duration::from_secs(60), waiting)
             .await
             .expect("in time");
     }

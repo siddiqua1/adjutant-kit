@@ -29,8 +29,9 @@ use tokio_rustls::rustls::crypto::CryptoProvider;
 use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio_util::sync::CancellationToken;
 
-/// Everything here takes milliseconds. Only a test that hangs gets this far.
-pub const PATIENCE: Duration = Duration::from_secs(10);
+/// Everything here takes milliseconds, or seconds on a busy computer. Only a test that hangs gets
+/// this far.
+pub const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Waits for something that takes milliseconds. Fails instead of blocking all tests if it hangs.
 pub async fn soon<T>(work: impl Future<Output = T>) -> T {

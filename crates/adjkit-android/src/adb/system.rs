@@ -37,6 +37,8 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 pub struct SystemAdb {
     search: AdbSearch,
+    /// How long the start of the server may take.
+    start_limit: Duration,
     /// Held while the program is looked up and its server is started, so that this happens once.
     startup: Mutex<()>,
     program: StdMutex<Option<AdbProgram>>,
@@ -55,6 +57,7 @@ impl SystemAdb {
     pub fn new(search: AdbSearch) -> Self {
         Self {
             search,
+            start_limit: START_SERVER_TIMEOUT,
             startup: Mutex::default(),
             program: StdMutex::default(),
             running: Mutex::default(),
@@ -90,7 +93,7 @@ impl SystemAdb {
             found => found?,
         };
         tracing::info!(path = %found.path.display(), source = ?found.source, "found adb");
-        start_server(&found.path).await;
+        start_server(&found.path, self.start_limit).await;
         self.set_program(Some(found.clone()));
         Ok(found.path)
     }
@@ -209,9 +212,9 @@ async fn is_any_running(emulators: &[Emulator]) -> bool {
 ///
 /// Otherwise the first real command starts it, and pays for the slow start with its own time
 /// limit.
-async fn start_server(program: &Path) {
+async fn start_server(program: &Path, limit: Duration) {
     let args = ["start-server".to_owned()];
-    let failure = match capture(program, &args, START_SERVER_TIMEOUT, MAX_OUTPUT).await {
+    let failure = match capture(program, &args, limit, MAX_OUTPUT).await {
         Ok(output) if output.succeeded() => return,
         Ok(output) => output.failure(&"start-server").to_string(),
         Err(error) => error.to_string(),
@@ -492,7 +495,11 @@ mod tests {
     }
 
     fn system_adb(program: &Path) -> SystemAdb {
-        SystemAdb::new(AdbSearch::from_vars(|_| None).with_program(program))
+        let search = AdbSearch::from_vars(|_| None).with_program(program);
+        SystemAdb {
+            start_limit: PLENTY,
+            ..SystemAdb::new(search)
+        }
     }
 
     #[tokio::test]

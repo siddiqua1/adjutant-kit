@@ -16,8 +16,9 @@ use crate::{PluginRelease, SigningKey};
 const REGION: &str = "default";
 const MANIFEST: &str = "/v1/apps/sample-app/manifest.json";
 const DOES_NOT_START: &str = "a damaged program";
-/// Much longer than anything here takes, unless it hangs.
-const SOON: Duration = Duration::from_secs(5);
+/// Much longer than anything here takes, even on a busy computer. The updater itself gives up on a
+/// silent server after 30 seconds, which must not look like a success.
+const SOON: Duration = Duration::from_secs(25);
 
 /// What the server says when someone asks for a path.
 #[derive(Debug, Clone)]

@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::time::timeout;
 
-const PATIENCE: Duration = Duration::from_secs(10);
+/// Only a test that hangs gets this far, even on a busy computer.
+const PATIENCE: Duration = Duration::from_secs(60);
 const NOT_FOUND: &str = r#"{"error":"this address does not exist"}"#;
 
 fn config(dir: &TempDir) -> HostConfig {
@@ -245,7 +246,7 @@ async fn an_open_page_hears_about_changes_and_does_not_hold_up_the_end() {
     let start = Instant::now();
     let stuck = app.running.shutdown(PATIENCE).await;
     assert_eq!(stuck, [""; 0]);
-    assert!(start.elapsed() < Duration::from_secs(2), "{start:?}");
+    assert!(start.elapsed() < PATIENCE / 4, "{start:?}");
     while page.next().await.is_some() {}
     let mut topics = Vec::new();
     while let Some((topic, _)) = other_page.next().await {

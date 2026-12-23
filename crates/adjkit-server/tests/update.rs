@@ -24,7 +24,9 @@ const PORT: &str = "ADJKIT_TEST_PORT";
 const DATA_DIR: &str = "ADJKIT_TEST_DATA_DIR";
 const SERVER: &str = "ADJKIT_TEST_SERVER";
 const PUBLIC_KEY: &str = "ADJKIT_TEST_PUBLIC_KEY";
-const PATIENCE: Duration = Duration::from_secs(30);
+/// For every step. Windows checks a new program before it starts, and a busy computer takes half a
+/// minute for that.
+const PATIENCE: Duration = Duration::from_secs(120);
 /// Windows takes two seconds to say that nothing listens on a port.
 const CONNECT_TIME: Duration = Duration::from_millis(200);
 const VERSION_MARK: &[u8] = b"\nversion of this copy: ";
@@ -65,7 +67,7 @@ fn child() {
         // If the other test fails, nobody else ends this process.
         let (stop, stopping) = (host.clone(), host.tasks.token());
         host.tasks.spawn("end", async move {
-            let end = tokio::time::sleep(Duration::from_secs(60));
+            let end = tokio::time::sleep(PATIENCE * 5);
             if stopping.run_until_cancelled(end).await.is_some() {
                 stop.request_stop(StopReason::Exit);
             }
@@ -178,4 +180,7 @@ async fn a_new_version_replaces_the_running_one() {
     let is_listening = || TcpStream::connect_timeout(&address, CONNECT_TIME).is_ok();
     wait_for(async || (!is_listening()).then_some(())).await;
     assert!(first.wait().expect("ended").success());
+    // Windows only deletes a program that has ended. Otherwise, it would stay in the temporary
+    // folder forever.
+    wait_for(async || fs::remove_file(&installed).ok()).await;
 }

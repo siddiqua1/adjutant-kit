@@ -12,7 +12,8 @@ use serde_json::Value;
 
 const PORT: &str = "ADJKIT_TEST_PORT";
 const DATA_DIR: &str = "ADJKIT_TEST_DATA_DIR";
-const PATIENCE: Duration = Duration::from_secs(20);
+/// For every step, and enough for a busy computer.
+const PATIENCE: Duration = Duration::from_secs(120);
 
 /// The application. Does nothing unless the other test started this process.
 #[test]
@@ -29,7 +30,7 @@ fn child() {
         // If the other test fails, nobody else ends this process.
         let (stop, stopping) = (host.clone(), host.tasks.token());
         host.tasks.spawn("end", async move {
-            let end = tokio::time::sleep(Duration::from_secs(60));
+            let end = tokio::time::sleep(PATIENCE * 5);
             if stopping.run_until_cancelled(end).await.is_some() {
                 stop.request_stop(StopReason::Exit);
             }

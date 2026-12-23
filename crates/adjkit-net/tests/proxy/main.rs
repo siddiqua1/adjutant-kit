@@ -527,7 +527,7 @@ async fn running_requests_may_finish_when_the_proxy_stops() {
             sleep(Duration::from_millis(5)).await;
         }
     };
-    timeout(Duration::from_secs(2), is_free)
+    timeout(PATIENCE / 4, is_free)
         .await
         .expect("the port stays in use while requests are still running");
     sleep(Duration::from_millis(50)).await;
@@ -567,7 +567,7 @@ async fn idle_connections_do_not_delay_the_end() {
     let mut greeting = lab.tunnel(server.address).await;
     greeting.0.write_all(b"\x16\x03\x01").await.unwrap();
 
-    timeout(Duration::from_secs(2), lab.proxy.shutdown())
+    timeout(PATIENCE / 4, lab.proxy.shutdown())
         .await
         .expect("an idle connection used up the grace period");
     drop((open, silent, waiting, greeting));

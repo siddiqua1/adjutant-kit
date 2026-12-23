@@ -267,7 +267,7 @@ async fn events_get_from_the_application_to_the_server() {
         .expect("client");
     let stats = client.get(format!("{}/v1/apps/sample-app/stats", server.url));
     let stats = stats
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(60))
         .send()
         .await
         .expect("send");
