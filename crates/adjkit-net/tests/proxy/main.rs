@@ -12,7 +12,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use reqwest::{StatusCode, Version};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
 
 use support::{
@@ -375,10 +375,9 @@ async fn a_tunnel_to_a_dead_server_is_refused() {
     let server = Server::start().await;
     let lab = Lab::start(&server).await;
     lab.hosts.withdraw(&plugin());
-    // Has a port, but does not listen on it.
-    let dead = TcpSocket::new_v4().unwrap();
-    dead.bind(ANY_PORT).unwrap();
-    let (_, head) = lab.tunnel(dead.local_addr().unwrap()).await;
+    // Nobody listens on the port of a connection, and no other program can take it.
+    let connection = TcpStream::connect(server.plain_address).await.unwrap();
+    let (_, head) = lab.tunnel(connection.local_addr().unwrap()).await;
     assert!(head.starts_with("HTTP/1.1 502"), "{head}");
 }
 
