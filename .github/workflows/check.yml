@@ -1,0 +1,50 @@
+# Runs scripts/check.sh on every system that the kit is made for.
+name: Check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch takes the place of a run that is not done yet.
+concurrency:
+  group: ${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: ${{ matrix.system }}
+    # Branches of this repository were already checked when they were pushed.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 45
+    strategy:
+      # The other systems still tell something when one of them fails.
+      fail-fast: false
+      matrix:
+        system: [windows-latest, ubuntu-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Rust version from Cargo.toml
+        run: |
+          version=$(sed -n 's/^rust-version = "\([^"]*\)".*/\1/p' Cargo.toml)
+          rustup toolchain install "$version" --profile minimal --component clippy,rustfmt --no-self-update
+          rustup default "$version"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Refuse an outdated Cargo.lock
+        run: cargo fetch --locked
+
+      - name: Run all checks
+        run: ./scripts/check.sh

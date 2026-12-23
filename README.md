@@ -61,3 +61,5 @@ adjkit-obs = { path = "../adjutant-kit/crates/adjkit-obs" }
 ```bash
 ./scripts/check.sh
 ```
+
+GitHub runs the same checks on Windows, Linux, and macOS after every push.
