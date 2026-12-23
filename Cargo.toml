@@ -9,6 +9,7 @@ members = [
     "crates/adjkit-release",
     "crates/adjkit-remote",
     "crates/adjkit-sched",
+    "crates/adjkit-server",
     "crates/adjutant-kit",
 ]
 resolver = "3"

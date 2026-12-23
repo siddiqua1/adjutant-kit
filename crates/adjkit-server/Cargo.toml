@@ -1,0 +1,44 @@
+[package]
+name = "adjkit-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Local companion HTTP host: lifecycle, request guard, live events, and embedded UI"
+
+[features]
+default = ["cli", "hardware", "telemetry-http", "updates"]
+# Command line arguments for `HostOptions`.
+cli = ["dep:clap"]
+# Name of the processor and size of the memory in diagnostics.
+hardware = ["adjkit-obs/hardware"]
+# Uploads telemetry in the background.
+telemetry-http = ["adjkit-obs/telemetry-http"]
+# Installs new versions of the application and its data from a release server.
+updates = ["dep:adjkit-release"]
+
+[dependencies]
+adjkit-core.workspace = true
+adjkit-obs.workspace = true
+adjkit-release = { workspace = true, optional = true, features = ["client"] }
+adjkit-sched.workspace = true
+axum.workspace = true
+clap = { workspace = true, optional = true }
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "signal"] }
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "test-util"] }
+tower.workspace = true
+zip.workspace = true
+
+[lints]
+workspace = true

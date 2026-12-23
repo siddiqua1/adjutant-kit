@@ -158,6 +158,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "adjkit-server"
+version = "0.1.0"
+dependencies = [
+ "adjkit-core",
+ "adjkit-obs",
+ "adjkit-release",
+ "adjkit-sched",
+ "axum",
+ "clap",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "zip",
+]
+
+[[package]]
 name = "adjutant-kit"
 version = "0.1.0"
 dependencies = [
