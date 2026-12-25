@@ -54,6 +54,8 @@ pub struct DataDirSpec {
     pub app_dir_name: String,
     /// Directory name used for a portable data directory beside the executable.
     pub portable_dir_name: String,
+    /// Optional marker file beside the executable that also enables portable mode.
+    pub portable_marker_name: Option<String>,
     /// Optional environment variable that overrides the data directory.
     pub env_override_var: Option<String>,
     /// Subdirectories that hold mutable data and are copied during relocation.
@@ -67,6 +69,7 @@ impl DataDirSpec {
         Self {
             app_dir_name: app_dir_name.into(),
             portable_dir_name: portable_dir_name.into(),
+            portable_marker_name: None,
             env_override_var: None,
             mutable_subdirs: Vec::new(),
         }
@@ -366,8 +369,14 @@ pub fn resolve_data_dir_with_env(
         } else if let Some(path) = env_override.filter(|path| !path.as_os_str().is_empty()) {
             (path.to_path_buf(), DataDirSource::Env, false)
         } else if let Some(path) = exe_dir
+            .filter(|dir| {
+                dir.join(&spec.portable_dir_name).is_dir()
+                    || spec
+                        .portable_marker_name
+                        .as_deref()
+                        .is_some_and(|marker| dir.join(marker).exists())
+            })
             .map(|dir| dir.join(&spec.portable_dir_name))
-            .filter(|path| path.is_dir())
         {
             (path, DataDirSource::Portable, true)
         } else {
@@ -881,6 +890,18 @@ mod tests {
         let info = resolve_data_dir_with_env(&spec, None, None, Some(&exe_dir), &config_root)
             .expect("portable");
         assert_eq!(info.data_dir, portable_dir);
+        assert_eq!(info.source, DataDirSource::Portable);
+        assert!(info.portable);
+
+        let marker_exe = temp.path().join("marker-exe");
+        fs::create_dir_all(&marker_exe).expect("marker exe dir");
+        fs::write(marker_exe.join("portable"), b"").expect("marker file");
+        let mut marker_spec = make_spec();
+        marker_spec.portable_marker_name = Some("portable".to_owned());
+        let info =
+            resolve_data_dir_with_env(&marker_spec, None, None, Some(&marker_exe), &config_root)
+                .expect("portable via marker");
+        assert_eq!(info.data_dir, marker_exe.join("sample-app-data"));
         assert_eq!(info.source, DataDirSource::Portable);
         assert!(info.portable);
 

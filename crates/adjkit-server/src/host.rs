@@ -116,6 +116,9 @@ pub struct HostConfig {
     ///
     /// Keys do not belong in there, see [`Host::private_dir`].
     pub data_folders: Vec<String>,
+    /// Optional marker file beside the executable that enables portable mode even before the
+    /// portable data folder exists.
+    pub portable_marker_name: Option<String>,
     /// How long tasks may take to clean up at the end, see [`run`]. Ten seconds by default.
     pub shutdown_time: Duration,
 }
@@ -138,12 +141,15 @@ impl HostConfig {
             #[cfg(feature = "updates")]
             updates: None,
             data_folders: Vec::new(),
+            portable_marker_name: None,
             shutdown_time: SHUTDOWN_TIME,
         }
     }
 
     fn data_dir_spec(&self) -> DataDirSpec {
         let mut spec = DataDirSpec::new(&self.app.dir_name, &self.app.portable_dir_name);
+        spec.portable_marker_name
+            .clone_from(&self.portable_marker_name);
         spec.env_override_var = Some(format!("{}_DATA_DIR", self.app.env_prefix));
         spec.mutable_subdirs = OWN_FOLDERS.map(str::to_owned).to_vec();
         spec.mutable_subdirs.extend(self.data_folders.clone());
@@ -772,6 +778,15 @@ where
         }
         result => result,
     }
+}
+
+/// Returns whether an instance of `app_id` is already answering at `address`.
+///
+/// Desktop launchers can call this before requesting elevated permissions, so a second start
+/// simply opens the existing page instead of prompting the user.
+#[must_use]
+pub fn is_already_running(address: SocketAddr, app_id: &str) -> bool {
+    is_running(from_this_computer(address), app_id)
 }
 
 /// Asks whoever uses `address` whether it is the same application.

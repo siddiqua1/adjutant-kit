@@ -11,7 +11,7 @@ use adjkit_obs::Activity;
 use adjkit_sched::{Job, JobContext, LaneConfig, Schedule, WhenBusy};
 use adjkit_server::{
     ApiError, Asset, Assets, CLIENT_JS, Host, HostConfig, HostError, HostOptions, RunningHost,
-    SetupError, Site, StopReason,
+    SetupError, Site, StopReason, is_already_running,
 };
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -183,6 +183,15 @@ async fn everything_has_its_address() {
     assert_eq!(content_type, "text/javascript; charset=utf-8");
     assert_eq!(client.text().await.expect("text"), CLIENT_JS);
 
+    let addr = app.host().address;
+    let same_app = tokio::task::spawn_blocking(move || is_already_running(addr, "sample-app"))
+        .await
+        .expect("join");
+    assert!(same_app);
+    let other_app = tokio::task::spawn_blocking(move || is_already_running(addr, "other-app"))
+        .await
+        .expect("join");
+    assert!(!other_app);
 }
 
 #[tokio::test]

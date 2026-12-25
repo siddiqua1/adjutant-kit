@@ -47,7 +47,8 @@ pub use assets::{Asset, Assets};
 pub use error::{ApiError, ApiJson};
 pub use guard::OriginGuard;
 pub use host::{
-    Host, HostConfig, HostError, HostInfo, HostOptions, RunningHost, SetupError, StopReason, run,
+    Host, HostConfig, HostError, HostInfo, HostOptions, RunningHost, SetupError, StopReason,
+    is_already_running, run,
 };
 pub use live::LiveState;
 pub use settings::Settings;
