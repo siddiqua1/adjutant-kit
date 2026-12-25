@@ -55,6 +55,20 @@ pub use site::Site;
 #[cfg(feature = "updates")]
 pub use updates::UpdateSource;
 
+/// The JavaScript module that connects a page with its application.
+///
+/// Pages can load it from `/api/system/client.js`. Tools such as Vite need the file next to the
+/// page's own ones, so an application that uses such a tool keeps a copy, and a test compares it
+/// with this one:
+///
+/// ```
+/// # let copy = adjkit_server::CLIENT_JS.replace("\r\n", "\n").replace('\n', "\r\n");
+/// // let copy = include_str!("../ui/src/client.js");
+/// let is_same = copy.lines().eq(adjkit_server::CLIENT_JS.lines());
+/// assert!(is_same, "the kit has a new client.js");
+/// ```
+pub const CLIENT_JS: &str = include_str!("client.js");
+
 /// Locks `mutex` even if another thread panicked while holding it.
 ///
 /// The locks in this crate only guard small updates that cannot be left half done.

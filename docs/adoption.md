@@ -276,7 +276,7 @@ fn main() -> ExitCode {
 ```
 
 - **Existing routes** can stay as they are. `main_plugin` puts them below `/api/`, so `/items` is still at `/api/items`.
-- **The event stream** of the application becomes `host.live.publish(topic, &value)`. The pages use [`live.js`](../examples/sample-companion/ui/live.js) in place of their own code, see [local-server.md](local-server.md).
+- **The event stream** of the application becomes `host.live.publish(topic, &value)`. The pages use the client of the kit in place of their own code, see [local-server.md](local-server.md#in-a-page).
 - **Settings** are described in `HostConfig::settings`. The kit stores them and offers them to the pages.
 - **Files for other programs**, such as a PAC script, go into `Site::public`. Everything below `/api/` is refused to other websites.
 - **The end** is the same whatever causes it. A task that has to clean up waits for `host.tasks.token()`, cleans up, and returns. It has `HostConfig::shutdown_time` for that, no matter how often somebody presses Ctrl+C, but at most four seconds after the window was closed. When Windows shuts down, it does not ask first, so repair at every start what the last run left behind. The documentation of `run` has the details.

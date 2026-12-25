@@ -10,8 +10,8 @@ use adjkit_core::{
 use adjkit_obs::Activity;
 use adjkit_sched::{Job, JobContext, LaneConfig, Schedule, WhenBusy};
 use adjkit_server::{
-    ApiError, Asset, Assets, Host, HostConfig, HostError, HostOptions, RunningHost, SetupError,
-    Site, StopReason,
+    ApiError, Asset, Assets, CLIENT_JS, Host, HostConfig, HostError, HostOptions, RunningHost,
+    SetupError, Site, StopReason,
 };
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -175,6 +175,14 @@ async fn everything_has_its_address() {
     let health: Value = serde_json::from_str(&health).expect("JSON");
     assert_eq!(health["app_id"], "sample-app");
     assert_eq!(health["build"]["version"], "1.2.3");
+
+    let client = app.send(Method::GET, "/api/system/client.js", None).await;
+    assert_eq!(client.status(), 200);
+    // Browsers refuse modules that are not declared as a script.
+    let content_type = &client.headers()["content-type"];
+    assert_eq!(content_type, "text/javascript; charset=utf-8");
+    assert_eq!(client.text().await.expect("text"), CLIENT_JS);
+
 }
 
 #[tokio::test]

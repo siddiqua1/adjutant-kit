@@ -1,4 +1,4 @@
-import { connect, request } from "/live.js";
+import { connect, request } from "/api/system/client.js";
 
 const PLUGIN = "example-plugin";
 const get = (id) => document.getElementById(id);
@@ -130,9 +130,10 @@ connect(
     update: showUpdate,
     [`${PLUGIN}/latest`]: showLatest,
   },
-  (isConnected) => {
+  (state) => {
+    const texts = { live: "Connected", lost: "Connection lost, trying again…" };
     const status = get("connection");
-    status.textContent = isConnected ? "Connected" : "Connection lost, trying again…";
-    status.className = isConnected ? "ok" : "error";
+    status.textContent = texts[state] ?? "Connecting…";
+    status.className = { live: "ok", lost: "error" }[state] ?? "";
   },
 );

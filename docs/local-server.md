@@ -4,7 +4,7 @@ Every application that uses `adjkit-server` offers the addresses below. They are
 
 There is no login. Every program and every account on this computer can use the application, and with `--bind`, so can every device that reaches the address. Only use that option in a network where you trust everyone.
 
-The [sample application](../examples/sample-companion) uses most of them. Its [`live.js`](../examples/sample-companion/ui/live.js) is a small client that works with every application, so you can copy it.
+The [sample application](../examples/sample-companion) uses most of them.
 
 ## Live values
 
@@ -24,6 +24,30 @@ The [sample application](../examples/sample-companion) uses most of them. Its [`
 - `?topics=jobs,update` limits the stream to some topics.
 - `GET /api/system/state/{topic}` returns a single value, for scripts.
 - The browser connects again on its own after a restart. If `run_id` in `host` is a new one, the page should reload itself, because the application may have been updated.
+
+### In a page
+
+The kit has a client for pages, which does all of this. It is a JavaScript module without dependencies.
+
+```js
+import { connect, request, whileVisible } from "/api/system/client.js";
+
+connect(
+  { jobs: showJobs, "example-plugin/latest": showLatest },
+  (state) => showConnection(state), // "connecting", "live", "paused", or "lost"
+);
+await request("POST", "/api/calculations", { limit: 1000 });
+```
+
+Tools such as Vite need a copy of [`client.js`](../crates/adjkit-server/src/client.js) next to the files of the page. The documentation of `adjkit_server::CLIENT_JS` shows a test that tells when there is a newer one. TypeScript finds the types in the comments if `allowJs` is on.
+
+**Browsers open at most six connections to an application, for all tabs together,** and every stream keeps one of them. An application opens its page at every start, and few people close the old tab. With six streams, no page gets an answer any more, and a seventh one does not even load. That is why `connect` only keeps its stream while the page is on the screen. A page that comes back gets the newest values at once. Until then its state is `connecting`, so it does not have to show an error.
+
+Requests that take long keep a connection, too. `whileVisible` ends them when the page disappears and sends them again when it is back, so only use it for requests that change nothing:
+
+```js
+const report = await whileVisible((signal) => request("GET", "/api/report", undefined, signal));
+```
 
 ## Requests
 

@@ -17,7 +17,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::site::AddDiagnostics;
-use crate::{ApiError, ApiJson, Host, HostInfo, StopReason};
+use crate::{ApiError, ApiJson, Assets, CLIENT_JS, Host, HostInfo, StopReason};
 
 const RECENT_LOGS: Duration = Duration::from_hours(24);
 /// Most events that the preview of waiting telemetry shows.
@@ -36,6 +36,7 @@ pub(crate) fn routes(host: Host, diagnostics: Vec<AddDiagnostics>) -> Router {
     let updates = Router::new();
     Router::new()
         .route("/health", get(health))
+        .route("/client.js", get(client))
         .route("/events", get(events))
         .route("/state/{*topic}", get(state))
         .route("/jobs", get(jobs))
@@ -61,6 +62,13 @@ pub(crate) fn routes(host: Host, diagnostics: Vec<AddDiagnostics>) -> Router {
 
 async fn health(State(system): State<System>) -> Json<HostInfo> {
     Json(HostInfo::clone(&system.host.info))
+}
+
+async fn client() -> Response {
+    const PATH: &str = "/client.js";
+    const FILE: Assets =
+        Assets::new(&[(PATH, "text/javascript; charset=utf-8", CLIENT_JS.as_bytes())]);
+    FILE.serve(PATH)
 }
 
 #[derive(Deserialize)]
