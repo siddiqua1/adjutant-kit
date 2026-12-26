@@ -9,12 +9,14 @@ use hyper::service::service_fn;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, copy_bidirectional_with_sizes};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 
 use super::forward::Origin;
 use super::{Listener, MAX_HTTP2_HEADERS};
+
+const RELAY_BUFFER_BYTES: usize = 64 * 1024;
 
 /// One client connection. It runs in a single task from its first request to its end.
 #[derive(Clone)]
@@ -92,7 +94,10 @@ impl Connection {
             .http1()
             .title_case_headers(true)
             .preserve_header_case(true);
-        builder.http2().max_header_list_size(MAX_HTTP2_HEADERS);
+        builder
+            .http2()
+            .adaptive_window(true)
+            .max_header_list_size(MAX_HTTP2_HEADERS);
         if origin.is_none() {
             builder = builder.http1_only();
         }
@@ -197,7 +202,13 @@ async fn relay(
     mut server: impl AsyncRead + AsyncWrite + Unpin,
 ) {
     // An error only means that one side closed without saying goodbye.
-    let _ = copy_bidirectional(&mut client, &mut server).await;
+    let _ = copy_bidirectional_with_sizes(
+        &mut client,
+        &mut server,
+        RELAY_BUFFER_BYTES,
+        RELAY_BUFFER_BYTES,
+    )
+    .await;
 }
 
 /// What a client speaks inside a tunnel.

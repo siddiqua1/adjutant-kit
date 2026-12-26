@@ -23,6 +23,8 @@ const UNDO_LIMIT: Duration = Duration::from_secs(30);
 const APP_PAUSE: Duration = Duration::from_secs(60);
 /// The list of running apps can miss an app once.
 const APP_MISSING_LIMIT: u32 = 2;
+/// How often to check a device that is already attached.
+const MONITOR_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Attaches one device again and again, whenever it is there.
 pub(super) struct Session<H> {
@@ -182,7 +184,7 @@ impl<H: DeviceHost> Session<H> {
                 port: attachment.port,
                 restart_app: distrusting_pid.is_some(),
             });
-            self.unless_interrupted(sleep(POLL_INTERVAL)).await?;
+            self.unless_interrupted(sleep(MONITOR_INTERVAL)).await?;
 
             let serial = self.current(device).serial;
             let health = self.unless_interrupted(setup.keep_alive(&serial, &attachment));

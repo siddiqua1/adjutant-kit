@@ -21,6 +21,10 @@ use super::tls::client_config;
 use super::{MAX_HTTP2_HEADERS, ProxyOptions};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -42,6 +46,7 @@ impl Upstream {
         tcp.enforce_http(false);
         tcp.set_nodelay(true);
         tcp.set_connect_timeout(Some(CONNECT_TIMEOUT));
+        tcp.set_keepalive(Some(TCP_KEEPALIVE));
         let connector = Connector {
             tcp,
             local_servers: options.local_servers,
@@ -50,10 +55,16 @@ impl Upstream {
         let tasks = Tasks::default();
         let mut client = Client::builder(tasks.clone());
         client
+            .timer(TokioTimer::new())
             .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             // Some servers wrongly depend on the usual spelling of header names.
             .http1_title_case_headers(true)
             .http1_preserve_header_case(true)
+            .http2_adaptive_window(true)
+            .http2_keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
+            .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
+            .http2_keep_alive_while_idle(true)
             .http2_max_header_list_size(MAX_HTTP2_HEADERS);
         let tls = client_config(&options.upstream_roots)?;
         let https = || {
